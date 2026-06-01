@@ -19,7 +19,8 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Optional
 
-import httpx
+import os
+
 from fastmcp import FastMCP
 
 from config import DATA_ROOT, PUBLISH_DIR, PUBLIC_SHARE_BASE_URL
@@ -129,70 +130,41 @@ def register(mcp: FastMCP):
         filename: str,
         expiry_days: int = 30,
     ) -> str:
-        """Convert a Markdown file to PDF using the Forge pipeline, then publish it.
+        """Convert a Markdown file to PDF and publish it — returns the public URL.
 
-        Runs preprocess_md.py (Unicode→LaTeX subscript converter) + pandoc/XeLaTeX
-        inside the Forge container, writes the PDF directly to /data/publish/{subfolder}/,
-        registers a UUID share entry, and returns the public URL — all in one step.
-
-        Prerequisites:
-          - /workspace/preprocess_md.py and /workspace/dcat-preamble.tex in Forge
-          - workspaces mounted at /data/workspaces in Forge (ro)
-          - publish-data volume mounted at /data/publish in Forge (rw)
+        Renders the Markdown in-process with reportlab (markdown_it -> reportlab,
+        vendored DejaVu fonts for full Unicode/Greek/subscript coverage), writes the
+        PDF straight to /data/publish/{subfolder}/, registers a UUID share entry, and
+        returns the live link. No external engine and no cross-container call: the
+        source is read from the read-only /data/workspaces mount, so the published PDF
+        always reflects canonical workspace content (no stale-mirror risk).
 
         Args:
             src_md:      Source Markdown path. Absolute, or relative to /data/workspaces.
-                         Example: "dcat/DCAT.md"  →  /data/workspaces/dcat/DCAT.md
+                         Example: "dcat/DCAT.md"  ->  /data/workspaces/dcat/DCAT.md
             subfolder:   Destination folder under /data/publish/ (e.g. "dcat")
             filename:    Output PDF filename (e.g. "DCAT.pdf")
             expiry_days: Days until the share expires (default 30)
         """
-        # Resolve source path
-        md_path = src_md if src_md.startswith("/") else f"/data/workspaces/{src_md}"
+        from tools import md2pdf  # local import: isolates converter from other share tools
 
-        # Ensure dest dir exists (Forge will also mkdir -p, but belt+suspenders)
+        # Resolve source path against the canonical workspaces mount.
+        md_path = src_md if src_md.startswith("/") else f"/data/workspaces/{src_md}"
+        if not os.path.exists(md_path):
+            return f"❌ Source Markdown not found: {md_path}"
+
         dest_dir = PUBLISH_DIR / subfolder
         dest_dir.mkdir(parents=True, exist_ok=True)
         dest_pdf = dest_dir / filename
-        out_path = f"/data/publish/{subfolder}/{filename}"
-
-        # Build the pipeline command executed inside Forge's container
-        command = (
-            f"set -e && "
-            f"python /workspace/preprocess_md.py '{md_path}' /tmp/_pub_preprocess.md && "
-            f"pandoc /tmp/_pub_preprocess.md "
-            f"--pdf-engine=xelatex "
-            f"--include-in-header=/workspace/dcat-preamble.tex "
-            f"-o '{out_path}' && "
-            f"echo OK"
-        )
 
         try:
-            resp = httpx.post(
-                "http://forge:8003/forge/internal/run",
-                json={"command": command, "workdir": "/workspace", "timeout": 180},
-                timeout=200,
-            )
-            resp.raise_for_status()
-            result = resp.json()
-        except httpx.HTTPStatusError as e:
-            return f"❌ Forge HTTP {e.response.status_code}: {e.response.text[:300]}"
-        except httpx.ConnectError:
-            return "❌ Cannot reach Forge (http://forge:8003) — is it running?"
+            used_title = md2pdf.convert(md_path, str(dest_pdf))
         except Exception as e:
-            return f"❌ Forge call failed: {e}"
+            return f"❌ PDF generation failed for {md_path}: {e}"
 
-        output = result.get("output", "").strip()
-        ok = result.get("ok", False)
+        if not dest_pdf.exists() or dest_pdf.stat().st_size == 0:
+            return f"❌ PDF generation produced no output: {dest_pdf}"
 
-        if not ok or not dest_pdf.exists():
-            return (
-                f"❌ PDF generation failed.\n"
-                f"Command: {command[:200]}\n"
-                f"Forge output:\n{output[:500]}"
-            )
-
-        # Register the share
         rel_path = f"{subfolder}/{filename}"
         entry = _make_entry(dest_pdf, rel_path, expiry_days)
 
@@ -208,7 +180,7 @@ def register(mcp: FastMCP):
             f"✅ PDF published: {rel_path} ({size_kb} KB)\n"
             f"🔗 {url}\n"
             f"⏳ Expires: {expires} ({expiry_days}d)\n"
-            f"Forge: {output[:120]}"
+            f"📄 {used_title}"
         )
 
 
