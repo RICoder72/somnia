@@ -25,6 +25,7 @@ import yaml
 from settings import cfg, cfg_section, raw_yaml, APP_DIR, DATA_DIR, SOLO_WORK_DIR, CONFIG_PATH
 
 from db import execute, execute_many, init_db as db_init, get_conn, put_conn
+from nudges import build_dream_note_nudges
 from work_queue import (
     register_activity,
     run_cycle,
@@ -3667,13 +3668,16 @@ def session_dashboard():
                 "note": f"Haven't touched this in {days_stale} days."
             })
 
-        # Surface recent dream notes as nudges
-        for dn in dream_notes[-3:]:
-            nudges.append({
-                "id": node['id'],
-                "type": "dream_note",
-                "note": dn.get("note", str(dn)) if isinstance(dn, dict) else str(dn)
-            })
+        # Surface dream-note nudges: timestamp-aware (resolution suppression,
+        # near-duplicate collapse, freshness windowing). See daemon/nudges.py.
+        ncfg = cfg_section('nudges')
+        nudges.extend(build_dream_note_nudges(
+            node['id'], dream_notes, now=now,
+            freshness_days=ncfg.get('freshness_days', 30),
+            resolution_freshness_days=ncfg.get('resolution_freshness_days', 7),
+            max_per_node=ncfg.get('max_per_node', 3),
+            dedup=ncfg.get('dedup', True),
+        ))
 
     # Check activity stats for context
     stats = get_graph_stats()

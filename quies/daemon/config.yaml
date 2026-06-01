@@ -54,6 +54,13 @@ graph:
   subgraph_depth: 3
   max_context_nodes: 50
 
+# Session-dashboard nudge surfacing (see daemon/nudges.py)
+nudges:
+  freshness_days: 30            # dream-note nudges older than this age off the dashboard
+  resolution_freshness_days: 7  # a "RESOLVED" note surfaces only this long, then disappears
+  max_per_node: 3               # cap nudges surfaced per pinned node
+  dedup: true                   # collapse near-identical repeated notes into one with a counter
+
 # Decay settings
 decay:
   passive_cooldown_per_cycle: 0.0005  # per scheduler tick (~15min). ~0.048/day

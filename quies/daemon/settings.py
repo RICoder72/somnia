@@ -77,6 +77,12 @@ DEFAULTS = {
         "subgraph_depth": 3,
         "max_context_nodes": 50,
     },
+    "nudges": {
+        "freshness_days": 30,
+        "resolution_freshness_days": 7,
+        "max_per_node": 3,
+        "dedup": True,
+    },
     "decay": {
         "passive_cooldown_per_cycle": 0.0005,
         "sltm_threshold": 0.05,
