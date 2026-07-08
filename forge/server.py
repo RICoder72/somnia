@@ -238,10 +238,116 @@ if _mcp_src.exists():
     shutil.copy2(_mcp_src, _claude_dir / '.mcp.json')
     print('🔌 MCP config restored')
 
-# Start cron scheduler
-if _crontab.exists():
-    os.system(f'crontab {_crontab} && /usr/sbin/cron')
-    print('🕐 Nuntii cron schedule loaded')
+# ── Nuntii in-process scheduler ─────────────────────────────────────────────
+# Replaces the external cron daemon. cron was never reliably present in the image
+# and did not survive container rebuilds, so scheduled dispatches silently stopped.
+# This background thread is PID 1's own scheduler: it re-reads the crontab file each
+# minute (so edits take effect live, no restart needed) and dispatches matching jobs.
+# The crontab lives in the persistent /workspace volume, so it survives rebuilds;
+# this scheduler is just the executor. All times are UTC, matching the crontab's
+# documented convention. Each job command already contains its own redirection to
+# /outputs/nuntii-reports/cron.log, so we run the command line verbatim via bash.
+import threading, time
+from datetime import datetime, timezone
+
+_CRON_LOG = Path('/outputs/nuntii-reports/cron.log')
+
+
+def _cron_field_matches(field: str, value: int, lo_bound: int, hi_bound: int) -> bool:
+    """Match one cron field. Supports '*', '*/n', 'a-b', 'a-b/n', and comma lists."""
+    for part in field.split(','):
+        part = part.strip()
+        step = 1
+        rng = part
+        if '/' in part:
+            rng, step_s = part.split('/', 1)
+            step = int(step_s)
+        if rng == '*':
+            lo, hi = lo_bound, hi_bound
+        elif '-' in rng:
+            lo_s, hi_s = rng.split('-', 1)
+            lo, hi = int(lo_s), int(hi_s)
+        else:
+            lo = hi = int(rng)
+        if lo <= value <= hi and (value - lo) % step == 0:
+            return True
+    return False
+
+
+def _cron_matches(fields, now) -> bool:
+    """Standard 5-field cron match for a given UTC datetime."""
+    minute, hour, dom, mon, dow = fields
+    # cron DOW: 0 and 7 are both Sunday. Python weekday(): Mon=0..Sun=6 -> Sun=0..Sat=6.
+    py_dow = (now.weekday() + 1) % 7
+    dow_norm = '0' if dow.strip() == '7' else dow
+    ok_minute = _cron_field_matches(minute, now.minute, 0, 59)
+    ok_hour   = _cron_field_matches(hour, now.hour, 0, 23)
+    ok_month  = _cron_field_matches(mon, now.month, 1, 12)
+    dom_restricted = dom.strip() != '*'
+    dow_restricted = dow.strip() != '*'
+    ok_dom = _cron_field_matches(dom, now.day, 1, 31)
+    ok_dow = _cron_field_matches(dow_norm, py_dow, 0, 6)
+    # When both day-of-month and day-of-week are restricted, cron matches on EITHER.
+    ok_day = (ok_dom or ok_dow) if (dom_restricted and dow_restricted) else (ok_dom and ok_dow)
+    return ok_minute and ok_hour and ok_month and ok_day
+
+
+def _parse_crontab(path: Path):
+    """Return [(fields, command)] from a crontab file, skipping comments/blanks."""
+    jobs = []
+    for raw in path.read_text().splitlines():
+        line = raw.strip()
+        if not line or line.startswith('#'):
+            continue
+        parts = line.split(None, 5)
+        if len(parts) < 6:
+            continue
+        jobs.append((parts[:5], parts[5]))
+    return jobs
+
+
+def _run_job(command: str):
+    """Dispatch a single job. The command carries its own log redirection."""
+    try:
+        subprocess.run(command, shell=True, cwd='/workspace', executable='/bin/bash')
+    except Exception as e:
+        try:
+            _CRON_LOG.parent.mkdir(parents=True, exist_ok=True)
+            with _CRON_LOG.open('a') as f:
+                f.write(f"\n[scheduler] job error: {e}\n")
+        except Exception:
+            pass
+
+
+def _scheduler_loop():
+    print('🕐 Nuntii in-process scheduler started (UTC, minute granularity)')
+    last_fired = {}
+    while True:
+        # Sleep to the top of the next minute, then evaluate jobs for that minute.
+        now = datetime.now(timezone.utc)
+        time.sleep(max(1, 60 - now.second))
+        now = datetime.now(timezone.utc)
+        minute_key = now.strftime('%Y-%m-%d %H:%M')
+        try:
+            jobs = _parse_crontab(_crontab) if _crontab.exists() else []
+        except Exception as e:
+            print(f'[scheduler] crontab parse error: {e}')
+            jobs = []
+        for idx, (fields, command) in enumerate(jobs):
+            try:
+                if not _cron_matches(fields, now):
+                    continue
+                job_id = f'{idx}:{command[:40]}'
+                if last_fired.get(job_id) == minute_key:
+                    continue  # already fired this minute
+                last_fired[job_id] = minute_key
+                threading.Thread(target=_run_job, args=(command,), daemon=True).start()
+            except Exception as e:
+                print(f'[scheduler] match error on line {idx}: {e}')
+
+
+# Start the scheduler thread (daemon so it never blocks shutdown)
+threading.Thread(target=_scheduler_loop, daemon=True).start()
 
 # ── Entry point ────────────────────────────────────────────────────────────
 
