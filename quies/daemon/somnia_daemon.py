@@ -3623,7 +3623,7 @@ def unpin_node(node_id):
 def session_dashboard():
     """Layer 0 awareness dashboard — pinned nodes + nudges."""
     pinned = execute("""
-        SELECT id, content, metadata, last_accessed, decay_state, dream_notes
+        SELECT id, content, metadata, last_accessed, decay_state, dream_notes, foundational
         FROM nodes WHERE pinned = TRUE
         ORDER BY last_accessed DESC NULLS LAST
     """, fetch='all') or []
@@ -3661,7 +3661,8 @@ def session_dashboard():
             except (json.JSONDecodeError, TypeError):
                 dream_notes = []
 
-        if days_stale > 14 and meta.get("status") != "shelved":
+        is_foundational = bool(node.get('foundational', False))
+        if days_stale > 14 and meta.get("status") != "shelved" and not is_foundational:
             nudges.append({
                 "id": node['id'],
                 "type": "stale",

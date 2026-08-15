@@ -35,6 +35,7 @@ from tools.types import register as register_types
 from api.store import register as register_store_api
 from api.files import register as register_files_api
 from api.browser import register as register_browser
+from api.shares import register as register_shares_api
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -65,6 +66,7 @@ register_types(mcp)
 register_store_api(mcp)
 register_files_api(mcp)
 register_browser(mcp)
+register_shares_api(mcp)
 
 # ── Services (graceful — failures don't block startup) ──────────────────────
 

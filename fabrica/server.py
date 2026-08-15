@@ -166,17 +166,59 @@ def container_rebuild(container: str, repo_path: str = "", dockerfile: str = "")
 
     df = dockerfile or reg.get("dockerfile", "Dockerfile")
 
-    # Stop existing
-    _run(f"docker stop {container}", timeout=30)
-    _run(f"docker rm {container}", timeout=10)
-
-    # Build — dockerfile path is relative to build_dir
+    # Build DETACHED. Heavy images (Forge: GIS/GDAL + `npm i -g claude-code`) take
+    # 10-15 min — far past any blocking subprocess timeout. The old timeout=300 here
+    # killed every Forge build at the 5-min mark, leaving stale images for ~4 months.
+    # Now we spawn `docker build` in its own session, stream to a log under
+    # /data/outputs/builds/<container>-build.log (readable via fs_read), and return
+    # immediately. The old container keeps running during the build (zero downtime);
+    # adopt the new image afterward with container_stop + container_start.
+    # Poll progress with container_build_status().
     image_name = reg.get("image", container)
-    ok, out = _run(f"docker build -t {image_name} -f {df} .", timeout=300, cwd=str(build_dir))
-    if not ok:
-        return f"❌ Build failed:\n{out}"
+    build_log_dir = OUTPUTS_DIR / "builds"
+    build_log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = build_log_dir / f"{container}-build.log"
+    start_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    shell_cmd = (
+        f"echo '=== BUILD START {start_ts} ({image_name}) ===' > '{log_path}'; "
+        f"docker build -t {image_name} -f {df} . >> '{log_path}' 2>&1; "
+        f"echo \"=== BUILD EXIT=$? $(date '+%Y-%m-%d %H:%M:%S') ===\" >> '{log_path}'"
+    )
+    subprocess.Popen(
+        shell_cmd, shell=True, cwd=str(build_dir),
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    return (
+        f"🔨 Detached build started for '{container}' → image '{image_name}'.\n"
+        f"   Log: outputs/builds/{container}-build.log (fs_read to monitor)\n"
+        f"   Old container keeps running until you adopt the new image.\n"
+        f"   Poll container_build_status('{container}'); when it shows EXIT=0, run "
+        f"container_stop then container_start to adopt."
+    )
 
-    return f"✅ Image '{image_name}' built. Use container_start() to launch it."
+
+@mcp.tool()
+def container_build_status(container: str) -> str:
+    """
+    Check the status of a detached build started by container_rebuild.
+
+    Reads outputs/builds/<container>-build.log and reports RUNNING / SUCCEEDED /
+    FAILED plus the log tail. When SUCCEEDED, adopt the new image with
+    container_stop then container_start.
+    """
+    log_path = OUTPUTS_DIR / "builds" / f"{container}-build.log"
+    if not log_path.exists():
+        return f"❓ No build log for '{container}' at outputs/builds/{container}-build.log"
+    text = log_path.read_text()
+    tail = "\n".join(text.strip().splitlines()[-25:])
+    if "BUILD EXIT=0 " in text:
+        status = "✅ SUCCEEDED"
+    elif "BUILD EXIT=" in text:
+        status = "❌ FAILED (nonzero exit)"
+    else:
+        status = "⏳ RUNNING (no exit marker yet)"
+    return f"{status} — '{container}' build\n{'─' * 40}\n…{tail}"
 
 
 @mcp.tool()
