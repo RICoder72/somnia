@@ -1,0 +1,17 @@
+[project]
+name = "somnia-discord"
+version = "0.1.0"
+description = "Somnia Discord MCP -- server administration via the Discord REST API"
+requires-python = ">=3.12"
+dependencies = [
+    "fastmcp>=2.0.0",
+    "uvicorn>=0.30.0",
+    "httpx>=0.27",
+]
+
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = []
