@@ -18,6 +18,7 @@ import json
 import os
 import time
 from typing import Any, Optional
+from urllib.parse import quote
 
 import httpx
 from fastmcp import FastMCP
@@ -55,7 +56,8 @@ def _req(method: str, path: str, body: Any = None, params: dict | None = None,
         raise RuntimeError("SOMNIA_DISCORD_TOKEN is not set")
     headers = {}
     if reason:
-        headers["X-Audit-Log-Reason"] = reason[:512]
+        # Discord expects this header URL-encoded; raw non-ASCII breaks httpx.
+        headers["X-Audit-Log-Reason"] = quote(reason[:512], safe=" ")
     with _client() as c:
         for attempt in range(3):
             r = c.request(method, path, json=body, params=params, headers=headers)
