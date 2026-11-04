@@ -17,10 +17,9 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 
-DATABASE_URL = os.environ.get(
-    "DATABASE_URL",
-    "postgresql://constellation:REDACTED-ROTATED@constellation-postgres:5432/constellation",
-)
+DATABASE_URL = os.environ.get("DATABASE_URL")
+if not DATABASE_URL:
+    raise SystemExit("DATABASE_URL is not set")
 
 OUTPUTS_DIR = Path(os.environ.get("OUTPUTS_DIR", "/data/outputs"))
 

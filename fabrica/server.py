@@ -8,6 +8,7 @@ Trust hierarchy: SSH → Fabrica → everything else.
 """
 
 from fastmcp import FastMCP
+import os
 import subprocess
 from pathlib import Path
 from datetime import datetime
@@ -332,7 +333,9 @@ def _run_db_backup() -> str:
 
     # Get postgres password from container env
     ok_pw, pgpass = _run("docker exec somnia-postgres sh -c 'echo $POSTGRES_PASSWORD'", timeout=10)
-    pgpass = pgpass.strip() if ok_pw and pgpass.strip() else "REDACTED-ROTATED"
+    pgpass = os.environ.get("POSTGRES_PASSWORD") or (pgpass.strip() if ok_pw else "")
+    if not pgpass:
+        return "❌ POSTGRES_PASSWORD not available (set it in config/.env for fabrica)"
 
     # Run pg_dump and write binary output directly
     try:

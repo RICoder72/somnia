@@ -14,10 +14,9 @@ from datetime import datetime, date
 from pathlib import Path
 
 BACKUP_DIR = Path("/data/somnia/backups")
-DATABASE_URL = os.environ.get(
-    "SOMNIA_DATABASE_URL",
-    "postgresql://constellation:REDACTED-ROTATED@constellation-postgres:5432/somnia"
-)
+DATABASE_URL = os.environ.get("SOMNIA_DATABASE_URL")
+if not DATABASE_URL:
+    raise SystemExit("SOMNIA_DATABASE_URL is not set")
 KEEP_COUNT = 2
 TABLES = [
     "nodes", "edges", "stm_nodes", "stm_edges", "inbox",
