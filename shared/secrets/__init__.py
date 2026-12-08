@@ -38,13 +38,19 @@ def _get_backend() -> SecretsBackend:
 
 
 def get_secret(key: str, default: Optional[str] = None) -> Optional[str]:
-    """Get a secret by key. Returns default if not found."""
+    """Get a secret by key. Returns default if the key is not found.
+
+    Backend construction errors (bad SOMNIA_MASTER_KEY, unreadable vault) are
+    not swallowed: they would otherwise turn every secret into None with only a
+    warning (REVIEW.md M-15).
+    """
+    backend = _get_backend()
     try:
-        value = _get_backend().get(key)
-        return value if value is not None else default
+        value = backend.get(key)
     except Exception as e:
-        logger.warning(f"secrets.get({key}) failed: {e}")
-        return default
+        logger.error(f"secrets.get({key}) failed: {e}")
+        raise
+    return value if value is not None else default
 
 
 def require_secret(key: str) -> str:

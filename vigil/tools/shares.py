@@ -19,12 +19,10 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Optional
 
-import os
-
 from fastmcp import FastMCP
 
 from config import DATA_ROOT, PUBLISH_DIR, PUBLIC_SHARE_BASE_URL
-from core.paths import validate
+from core.paths import validate, safe_name, safe_slug, under
 
 SHARES_FILE = PUBLISH_DIR / "_shares.json"
 
@@ -93,16 +91,23 @@ def register(mcp: FastMCP):
             filename:    Override output filename (default: source filename)
             expiry_days: Days until the share expires. Common values: 30, 60, 90.
         """
-        source = validate(src)
+        try:
+            source = validate(src)
+        except ValueError as e:
+            return f"❌ {e}"
         if not source.exists():
             return f"❌ Source not found: {src}"
         if not source.is_file():
             return f"❌ Not a file: {src}"
 
-        dest_filename = filename or source.name
-        dest_dir = PUBLISH_DIR / subfolder
+        try:
+            subfolder = safe_slug(subfolder, "subfolder")
+            dest_filename = safe_name(filename or source.name)
+            dest = under(PUBLISH_DIR, subfolder, dest_filename)
+        except ValueError as e:
+            return f"❌ {e}"
+        dest_dir = dest.parent
         dest_dir.mkdir(parents=True, exist_ok=True)
-        dest = dest_dir / dest_filename
 
         shutil.copy2(source, dest)
 
@@ -148,14 +153,25 @@ def register(mcp: FastMCP):
         """
         from tools import md2pdf  # local import: isolates converter from other share tools
 
-        # Resolve source path against the canonical workspaces mount.
-        md_path = src_md if src_md.startswith("/") else f"/data/workspaces/{src_md}"
-        if not os.path.exists(md_path):
+        # Resolve source path against the canonical workspaces mount, and keep
+        # it inside /data: rendering /proc/self/environ into a public PDF was
+        # possible before (REVIEW.md CR-2).
+        try:
+            md_source = validate(src_md if src_md.startswith("/") else f"workspaces/{src_md}")
+        except ValueError as e:
+            return f"❌ {e}"
+        md_path = str(md_source)
+        if not md_source.is_file() or md_source.suffix.lower() not in (".md", ".markdown", ".txt"):
             return f"❌ Source Markdown not found: {md_path}"
 
-        dest_dir = PUBLISH_DIR / subfolder
+        try:
+            subfolder = safe_slug(subfolder, "subfolder")
+            filename = safe_name(filename)
+            dest_pdf = under(PUBLISH_DIR, subfolder, filename)
+        except ValueError as e:
+            return f"❌ {e}"
+        dest_dir = dest_pdf.parent
         dest_dir.mkdir(parents=True, exist_ok=True)
-        dest_pdf = dest_dir / filename
 
         try:
             used_title = md2pdf.convert(md_path, str(dest_pdf))

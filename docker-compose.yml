@@ -36,9 +36,12 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-    ports:
-      - "8010:8010"   # Flask API
-      - "8011:8011"   # MCP server (SSE)
+    # Not published on the host (REVIEW.md CR-1/H-7): reachable only on mcp-net,
+    # through the router's auth_request. Use "docker compose exec" or the router
+    # for debugging rather than re-adding a ports: mapping.
+    expose:
+      - "8010"   # Flask API
+      - "8011"   # MCP server (SSE)
     volumes:
       - ./quies:/app:ro
       - ./shared:/opt/shared:ro
@@ -72,12 +75,15 @@ services:
       dockerfile: Dockerfile
     container_name: vigil
     restart: unless-stopped
-    ports:
-      - "8000:8000"
+    expose:
+      - "8000"
     volumes:
       - ${SOMNIA_CONFIG_DIR:-./config}:/data/config:ro
       - ${SOMNIA_WORKSPACES_DIR:-./workspaces}:/data/workspaces
-      - ${SOMNIA_REPOS_DIR:-./}:/data/repos
+      # The repos directory, not the compose checkout root: mounting "./" put
+      # this checkout's .env inside the container (REVIEW.md M-17). The somnia
+      # checkout itself still lives under repos/, so keep secrets out of it.
+      - ${SOMNIA_REPOS_DIR:-${SOMNIA_DATA_ROOT:-/volume1/docker/somnia}/repos}:/data/repos
       - ${SOMNIA_OUTPUTS_DIR:-./outputs}:/data/outputs
       - ${SOMNIA_RUNTIME_DIR:-./runtime}:/data/runtime
       - ${SOMNIA_DATA_ROOT:-/volume1/docker/somnia}/publish:/data/publish
@@ -113,11 +119,19 @@ services:
       dockerfile: Dockerfile
     container_name: fabrica
     restart: unless-stopped
-    ports:
-      - "8001:8001"
+    expose:
+      - "8001"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
-      - ${SOMNIA_DATA_ROOT:-/volume1/docker/somnia}:/data
+      # Only what Fabrica needs, instead of the whole data root read-write
+      # (REVIEW.md M-17): registry and secrets read-only, repos read-only for
+      # builds, backups and outputs read-write.
+      - ${SOMNIA_DATA_ROOT:-/volume1/docker/somnia}/config:/data/config:ro
+      - ${SOMNIA_DATA_ROOT:-/volume1/docker/somnia}/repos:/data/repos:ro
+      - ${SOMNIA_DATA_ROOT:-/volume1/docker/somnia}/backups:/data/backups
+      - ${SOMNIA_DATA_ROOT:-/volume1/docker/somnia}/outputs:/data/outputs
+      - ${SOMNIA_DATA_ROOT:-/volume1/docker/somnia}/domains:/data/domains:ro
+      - ${SOMNIA_DATA_ROOT:-/volume1/docker/somnia}/documents:/data/documents:ro
     networks:
       - mcp-net
     healthcheck:
@@ -133,8 +147,8 @@ services:
       dockerfile: Dockerfile
     container_name: forge
     restart: unless-stopped
-    ports:
-      - "8003:8003"
+    expose:
+      - "8003"
     volumes:
       - ${SOMNIA_DATA_ROOT:-/volume1/docker/somnia}/forge/workspace:/workspace
       - ${SOMNIA_DATA_ROOT:-/volume1/docker/somnia}/outputs:/outputs
@@ -156,8 +170,8 @@ services:
       dockerfile: Dockerfile
     container_name: portal
     restart: unless-stopped
-    ports:
-      - "8002:8002"
+    expose:
+      - "8002"
     volumes:
       - ${SOMNIA_CONFIG_DIR:-./config}:/data/config:ro
       - ${SOMNIA_DOMAINS_DIR:-./domains}:/data/domains:ro

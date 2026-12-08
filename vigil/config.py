@@ -19,7 +19,10 @@ DOCKER_NETWORK = "mcp-net"
 
 # Public URL for published outputs (served via Somnia router)
 # Set SOMNIA_PUBLIC_URL to your host's base URL (e.g. https://myhost.example.com)
-_public_url = os.environ.get("SOMNIA_PUBLIC_URL", "http://localhost")
+_public_url = os.environ.get("SOMNIA_PUBLIC_URL", "").rstrip("/")
+if not _public_url:
+    # Without this every share link comes back as http://localhost (REVIEW.md M-9).
+    raise RuntimeError("SOMNIA_PUBLIC_URL is not set (e.g. https://your.host); refusing to start")
 PUBLIC_BASE_URL = f"{_public_url}/output"
 
 # Share publish system
@@ -33,10 +36,10 @@ DOMAIN_TRIGGERS_FILE = CONFIG_DIR / "domain_triggers.json"
 STORAGE_CONFIG = CONFIG_DIR / "storage_accounts.json"
 
 # Database (shared Somnia PostgreSQL)
-DATABASE_URL = os.environ.get(
-    "DATABASE_URL",
-    "postgresql://somnia:changeme@somnia-postgres:5432/somnia",
-)
+DATABASE_URL = os.environ.get("DATABASE_URL", "")
+if not DATABASE_URL:
+    # No silent fallback to a known credential (REVIEW.md CR-3).
+    raise RuntimeError("DATABASE_URL is not set; refusing to start with a hardcoded fallback")
 # Scope enforcement mode (Phase 2 workspace bindings)
 #   advisory  — scope violations log a warning but tool proceeds (default)
 #   enforce   — scope violations raise and tool fails

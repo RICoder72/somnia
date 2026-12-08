@@ -63,11 +63,16 @@ def register(mcp: FastMCP):
     @mcp.custom_route("/api/files/{path:path}", methods=["DELETE"])
     async def api_delete_file(request: Request) -> JSONResponse:
         """Delete a published file. Path is relative to outputs root."""
-        rel_path = request.path_params["path"]
+        rel_path = request.path_params["path"].strip()
 
-        # Safety: resolve and ensure it's within OUTPUTS_DIR
-        target = (OUTPUTS_DIR / rel_path).resolve()
-        if not str(target).startswith(str(OUTPUTS_DIR.resolve())):
+        # Safety: a real relative path, resolved inside OUTPUTS_DIR. An empty
+        # path or "." used to resolve to OUTPUTS_DIR itself and rmtree it
+        # (REVIEW.md CR-2).
+        if not rel_path or rel_path in (".", "..") or rel_path.startswith("/"):
+            return JSONResponse({"error": "invalid path"}, status_code=400)
+        root = OUTPUTS_DIR.resolve()
+        target = (root / rel_path).resolve()
+        if target == root or not target.is_relative_to(root):
             return JSONResponse({"error": "path traversal denied"}, status_code=403)
 
         if not target.exists():
@@ -77,8 +82,12 @@ def register(mcp: FastMCP):
             target.unlink()
             return JSONResponse({"deleted": rel_path})
         elif target.is_dir():
-            # Only delete empty dirs or dirs explicitly
-            shutil.rmtree(target)
+            # Directories are only removed when empty; recursive deletes are
+            # not offered through the API.
+            try:
+                target.rmdir()
+            except OSError:
+                return JSONResponse({"error": "directory not empty"}, status_code=409)
             return JSONResponse({"deleted": rel_path, "type": "directory"})
 
         return JSONResponse({"error": "unknown file type"}, status_code=400)

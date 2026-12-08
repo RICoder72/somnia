@@ -43,7 +43,7 @@ def _client() -> httpx.Client:
         base_url=API,
         headers={
             "Authorization": f"Bot {TOKEN}",
-            "User-Agent": "SomniaDiscordMCP (https://zanni.synology.me, 0.1)",
+            "User-Agent": "SomniaDiscordMCP (https://github.com/somnia, 0.1)",
         },
         timeout=30,
     )
@@ -54,6 +54,11 @@ def _req(method: str, path: str, body: Any = None, params: dict | None = None,
     """Call the API, honouring rate limits once, returning parsed JSON or {}."""
     if not TOKEN:
         raise RuntimeError("SOMNIA_DISCORD_TOKEN is not set")
+    # httpx treats an absolute URL as overriding base_url, which would send the
+    # bot token to whatever host the (LLM) caller named (REVIEW.md M-16).
+    _route = path.split("?", 1)[0] if isinstance(path, str) else ""
+    if not _route.startswith("/") or "://" in _route or _route.startswith("//"):
+        raise ValueError(f"path must be relative to the Discord API, e.g. /guilds/<id>: {path!r}")
     headers = {}
     if reason:
         # Discord expects this header URL-encoded; raw non-ASCII breaks httpx.

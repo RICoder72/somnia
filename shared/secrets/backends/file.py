@@ -80,25 +80,34 @@ class FileBackend(SecretsBackend):
         self._path.parent.mkdir(parents=True, exist_ok=True)
 
         lock_path = self._path.with_suffix(".lock")
-        # Simple file-based lock with timeout
-        for _ in range(50):  # 5 second timeout
-            try:
-                fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                os.close(fd)
-                break
-            except FileExistsError:
-                time.sleep(0.1)
-        else:
-            # Stale lock — force break after timeout
+
+        def _acquire() -> bool:
+            for _ in range(50):  # 5 second timeout
+                try:
+                    fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                    os.close(fd)
+                    return True
+                except FileExistsError:
+                    time.sleep(0.1)
+            return False
+
+        if not _acquire():
+            # Stale lock: break it, then go back and acquire it properly instead
+            # of proceeding unlocked (REVIEW.md M-15).
             logger.warning(f"Breaking stale lock: {lock_path}")
             lock_path.unlink(missing_ok=True)
+            if not _acquire():
+                raise RuntimeError(f"Could not acquire vault lock: {lock_path}")
 
         try:
             plaintext = json.dumps(data, indent=2, sort_keys=True).encode()
             encrypted = self._fernet.encrypt(plaintext)
-            # Atomic write via temp file + rename
+            # Atomic write via temp file + rename; the temp file is created
+            # 0600 from the start rather than chmod'ed after the fact.
             tmp_path = self._path.with_suffix(".tmp")
-            tmp_path.write_bytes(encrypted)
+            fd = os.open(str(tmp_path), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(encrypted)
             tmp_path.rename(self._path)
             # Restrictive permissions
             os.chmod(str(self._path), 0o600)

@@ -37,7 +37,9 @@ from fastapi import FastAPI, UploadFile, File, HTTPException, Query
 from fastapi.responses import HTMLResponse, FileResponse, JSONResponse, Response
 from pathlib import Path
 from datetime import datetime, timezone
+import html as _html
 import json
+from urllib.parse import quote
 import mimetypes
 import os
 import re
@@ -65,10 +67,11 @@ CONFIG_FILE    = Path("/data/config/portal.json")
 QUERIES_FILE   = Path("/data/config/portal-queries.json")
 
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
-DB_URL = os.environ.get(
-    "PORTAL_DB_URL",
-    "postgresql://portal_reader:REDACTED-ROTATED@constellation-postgres:5432/constellation"
-)
+DB_URL = os.environ.get("PORTAL_DB_URL", "")
+if not DB_URL:
+    # Fail loudly: a silent fallback to a baked-in credential is how an old
+    # password ended up in git history (REVIEW.md CR-3).
+    raise RuntimeError("PORTAL_DB_URL is not set; refusing to start with a hardcoded fallback")
 
 ALLOWED_EXTENSIONS = {
     ".pdf", ".md", ".txt", ".docx", ".xlsx", ".xls",
@@ -169,10 +172,18 @@ def get_domain_info(domain: str) -> dict:
 
 def safe_resolve(base: Path, rel: str = "") -> Path:
     """Resolve path within base, rejecting traversal attempts."""
-    target = (base / rel).resolve() if rel else base.resolve()
-    if not str(target).startswith(str(base.resolve())):
+    root = base.resolve()
+    target = (root / rel).resolve() if rel else root
+    # is_relative_to, not a string prefix: "/data/workspaces/claude-archive"
+    # must not pass for base "/data/workspaces/claude" (REVIEW.md H-8).
+    if not target.is_relative_to(root):
         raise HTTPException(403, "Path traversal not permitted")
     return target
+
+
+def esc(value) -> str:
+    """HTML-escape a value pulled from a manifest or config before rendering."""
+    return _html.escape("" if value is None else str(value), quote=True)
 
 
 def fmt_size(b: int) -> str:
@@ -467,12 +478,15 @@ async def landing():
     node_cards = ""
     for node in nodes:
         nid = node["id"]
-        icon = node.get("icon", "📁")
-        name = node.get("name", nid)
-        desc = node.get("description", "")
-        status = node.get("status", "")
-        decay = node.get("decay", 1.0)
-        last_activity = node.get("last_activity", "")
+        icon = esc(node.get("icon", "📁"))
+        name = esc(node.get("name", nid))
+        desc = esc(node.get("description", ""))
+        status = esc(node.get("status", ""))
+        try:
+            decay = float(node.get("decay", 1.0))
+        except (TypeError, ValueError):
+            decay = 1.0
+        last_activity = esc(node.get("last_activity", ""))
         has_collab = node.get("has_collab_space", True)
 
         # Status badge
@@ -712,8 +726,8 @@ async def landing():
 @app.get("/portal/files/{domain}", response_class=HTMLResponse)
 async def file_browser_page(domain: str):
     info = get_domain_info(domain)
-    label = info.get("label", domain)
-    icon = info.get("icon", "📁")
+    label = esc(info.get("label", domain))
+    icon = esc(info.get("icon", "📁"))
 
     body = f"""
     <div class="breadcrumb">
@@ -908,30 +922,35 @@ async def view_file(domain: str, path: str = Query(...)):
         raise HTTPException(404, "File not found")
 
     ext = target.suffix.lower()
-    label = info.get("label", domain)
+    label = esc(info.get("label", domain))
     back_path = str(Path(path).parent) if "/" in path else ""
-    back_url = f"/portal/files/{domain}" + (f"?path={back_path}" if back_path else "")
+    back_url = f"/portal/files/{domain}" + (f"?path={quote(back_path)}" if back_path else "")
+    name_html = esc(target.name)
+    path_q = quote(path)
 
     if ext == ".md":
         raw = target.read_text(encoding="utf-8", errors="replace")
-        escaped = raw.replace("\\", "\\\\").replace("`", "\\`").replace("${", "\\${")
+        # JSON-encode the markdown for the script block (no template literal, so
+        # "`" and "${" cannot break out) and neutralise "</script>" inside it.
+        md_json = json.dumps(raw).replace("</", "<\\/")
         body = f"""
     <div class="breadcrumb">
       <a href="/portal">Portal</a>
       <span class="sep">/</span>
       <a href="/portal/files/{domain}">{label}</a>
       <span class="sep">/</span>
-      <span>{target.name}</span>
+      <span>{name_html}</span>
     </div>
     <div class="view-toolbar" style="display:flex;align-items:center;gap:12px;margin-bottom:20px;">
       <a href="{back_url}" class="btn btn-secondary" style="font-size:12px;">← Back</a>
-      <a href="/portal/api/download/{domain}?path={path}" class="btn btn-secondary" style="font-size:12px;">↓ Download</a>
+      <a href="/portal/api/download/{domain}?path={path_q}" class="btn btn-secondary" style="font-size:12px;">↓ Download</a>
       <button onclick="window.print()" class="btn btn-secondary" style="font-size:12px;cursor:pointer;">🖨 Print</button>
     </div>
     <div class="md-card" style="background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:32px 40px;max-width:860px;">
       <div id="md-content"></div>
     </div>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/marked/9.1.6/marked.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.1.6/purify.min.js"></script>
     <style>
       #md-content h1,#md-content h2,#md-content h3 {{ color:var(--text);margin:1.2em 0 0.4em; }}
       #md-content h1 {{ font-size:1.6em;border-bottom:1px solid var(--border);padding-bottom:0.3em; }}
@@ -977,34 +996,61 @@ async def view_file(domain: str, path: str = Query(...)):
       }}
     </style>
     <script>
-      document.getElementById('md-content').innerHTML = marked.parse(`{escaped}`);
+      const mdSource = {md_json};
+      document.getElementById('md-content').innerHTML = DOMPurify.sanitize(marked.parse(mdSource));
     </script>"""
         return html_shell(target.name, body)
 
     mime, _ = mimetypes.guess_type(str(target))
+    # Uploaded HTML, SVG and the like are served as downloads, not rendered
+    # same-origin next to the session cookie (REVIEW.md H-8).
+    inline_ok = ext in (".pdf", ".png", ".jpg", ".jpeg", ".gif", ".txt", ".csv", ".json")
+    disposition = "inline" if inline_ok else "attachment"
+    safe_fn = target.name.replace('"', "")
     return Response(
         content=target.read_bytes(),
         media_type=mime or "application/octet-stream",
-        headers={"Content-Disposition": f'inline; filename="{target.name}"'}
+        headers={
+            "Content-Disposition": f'{disposition}; filename="{safe_fn}"',
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
 
 @app.post("/portal/api/upload/{domain}")
 async def api_upload(domain: str, file: UploadFile = File(...), path: str = Query("")):
     info = get_domain_info(domain)
-    ext = Path(file.filename).suffix.lower()
+    # Bare filename only: "../x" or an absolute name used to write anywhere
+    # under the workspaces mount (REVIEW.md H-8).
+    fname = Path(file.filename or "").name
+    if not fname or fname in (".", "..") or fname != (file.filename or "").strip():
+        raise HTTPException(400, "Invalid filename")
+    ext = Path(fname).suffix.lower()
     if ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(400, f"File type '{ext}' not permitted")
     docs = DATA_ROOT / info["docs_path"]
     dest_dir = safe_resolve(docs, path)
     if not dest_dir.is_dir():
         raise HTTPException(400, "Target path is not a directory")
-    content = await file.read()
-    if len(content) > MAX_UPLOAD_BYTES:
-        raise HTTPException(413, "File exceeds 50 MB limit")
-    dest = dest_dir / file.filename
-    dest.write_bytes(content)
-    return {"ok": True, "saved": str(dest.relative_to(docs)), "bytes": len(content)}
+    dest = safe_resolve(dest_dir, fname)
+    # Stream to disk with the limit enforced as bytes arrive, not after.
+    written = 0
+    tmp = dest.with_name(dest.name + ".uploading")
+    try:
+        with tmp.open("wb") as fh:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > MAX_UPLOAD_BYTES:
+                    raise HTTPException(413, "File exceeds 50 MB limit")
+                fh.write(chunk)
+        tmp.replace(dest)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+    return {"ok": True, "saved": str(dest.relative_to(docs)), "bytes": written}
 
 
 # ---------------------------------------------------------------------------

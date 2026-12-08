@@ -4,7 +4,6 @@ Somnia nightly DB backup — called by cron at 02:00 daily.
 Dumps somnia-postgres to /data/backups/db/ and prunes old dumps.
 """
 
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -26,24 +25,12 @@ def main():
 
     log("=== DB backup starting ===")
 
-    # Get postgres password from running container env
-    try:
-        pw_result = subprocess.run(
-            ["docker", "exec", CONTAINER, "sh", "-c", "echo $POSTGRES_PASSWORD"],
-            capture_output=True, text=True, timeout=10
-        )
-        pgpass = pw_result.stdout.strip()
-    except Exception:
-        pgpass = ""
-    # Prefer Fabrica's own env (config/.env via env_from_secrets); the postgres container env goes stale after a rotation
-    pgpass = os.environ.get("POSTGRES_PASSWORD") or pgpass
-    if not pgpass:
-        raise SystemExit("POSTGRES_PASSWORD not available")
-
-    # pg_dump
+    # pg_dump over the container's local socket as the postgres OS user. The
+    # official image trusts local socket connections, so no password is needed
+    # and none appears on a command line (REVIEW.md H-9).
     try:
         result = subprocess.run(
-            ["docker", "exec", "-e", f"PGPASSWORD={pgpass}", CONTAINER,
+            ["docker", "exec", "-u", "postgres", CONTAINER,
              "pg_dump", "-U", DB_USER, "-d", DB_NAME, "-Fc"],
             capture_output=True, timeout=120
         )

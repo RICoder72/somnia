@@ -23,6 +23,28 @@ OUTPUTS_DIR = Path("/outputs")     # shared with Vigil for publish
 REPOS_DIR   = Path("/repos")       # NAS repos mount
 ALLOWED_ROOTS = [WORKSPACE, OUTPUTS_DIR, REPOS_DIR, Path("/tmp")]
 
+# Files the MCP file tools must never read or write (REVIEW.md CR-1c): the
+# Nuntii env file holds the Claude OAuth token, and the crontab, agent
+# definitions and MCP config are executed or loaded as code by this process.
+# shell_exec is a root shell and cannot be fenced this way; the lasting fix is
+# to keep nuntii.env outside the workspace mount (see REVIEW.md item 11).
+_PROTECTED = [
+    WORKSPACE / "nuntii" / "nuntii.env",
+    WORKSPACE / "nuntii" / "crontab",
+    WORKSPACE / "nuntii" / "mcp.json",
+    WORKSPACE / "nuntii" / "agents",
+]
+
+
+def _is_protected(resolved: Path) -> bool:
+    for p in _PROTECTED:
+        try:
+            resolved.relative_to(p.resolve())
+            return True
+        except ValueError:
+            continue
+    return False
+
 mcp = FastMCP("Constellation Forge")
 
 # ── Helpers ────────────────────────────────────────────────────────────────
@@ -100,6 +122,8 @@ def read_file(path: str) -> str:
     """
     try:
         resolved = _safe_path(path)
+        if _is_protected(resolved):
+            return f"[refused: {path} is a protected Nuntii file]"
         if not resolved.exists():
             return f"[not found: {path}]"
         if not resolved.is_file():
@@ -128,6 +152,8 @@ def write_file(path: str, content: str) -> str:
     """
     try:
         resolved = _safe_path(path)
+        if _is_protected(resolved):
+            return f"[refused: {path} is a protected Nuntii file]"
         # Must be in workspace or outputs (not repos — those are git-managed)
         for writable in [WORKSPACE, OUTPUTS_DIR, Path("/tmp")]:
             try:
