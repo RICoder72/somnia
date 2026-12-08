@@ -28,6 +28,12 @@ RUN uv pip install --system -e .
 # Trust /data for git operations
 RUN git config --global --add safe.directory '*'
 
+# Default git identity for commits made by Vigil's git tools. Previously this
+# was set by hand inside the running container and lost on every rebuild.
+# GIT_AUTHOR_* / GIT_COMMITTER_* env vars (see docker-compose.yml) override it.
+RUN git config --global user.name "Claude (Somnia)" \
+ && git config --global user.email "claude@somnia.local"
+
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \

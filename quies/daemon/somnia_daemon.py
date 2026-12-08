@@ -13,19 +13,18 @@ import sys
 import json
 import re
 import subprocess
-import anthropic
 import uuid
 import threading
 import time
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from flask import Flask, jsonify, request
 import yaml
 from settings import cfg, cfg_section, raw_yaml, APP_DIR, DATA_DIR, SOLO_WORK_DIR, CONFIG_PATH
 
 from db import execute, execute_many, init_db as db_init, get_conn, put_conn
-from nudges import build_dream_note_nudges
+from nudges import build_dream_note_nudges, is_near_duplicate, _parse_note as _parse_dream_note
 from work_queue import (
     register_activity,
     run_cycle,
@@ -674,7 +673,7 @@ def record_activity(activity_type, metadata=None):
     import psycopg2.extras
     execute(
         "INSERT INTO activity (id, type, timestamp, metadata) VALUES (%s, %s, %s, %s)",
-        (str(uuid.uuid4()), activity_type, datetime.now().isoformat(),
+        (str(uuid.uuid4()), activity_type, datetime.now(timezone.utc).isoformat(),
          json.dumps(metadata) if metadata else None)
     )
 
@@ -759,14 +758,70 @@ def get_solo_work_since_last_interaction():
     return row['count']
 
 
+def _utc_day_start():
+    """Midnight UTC today. All daily accounting uses UTC so it matches dream_log."""
+    return datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+
+
 def get_daily_cost():
-    """Get total API cost for today across all autonomous phases."""
-    today_start = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    """CLI-estimated cost (total_cost_usd from claude --output-format json) since
+    UTC midnight. Informational only: every phase runs through the Claude Code
+    CLI on the OAuth subscription, so this number is a token-based estimate, not
+    a bill, and nothing gates on it any more (see check_daily_limits)."""
     row = execute(
         "SELECT COALESCE(SUM(total_cost_usd), 0) as total FROM diagnostics "
         "WHERE timestamp >= %s",
-        (today_start.isoformat(),), fetch='one')
+        (_utc_day_start(),), fetch='one')
     return float(row['total']) if row else 0.0
+
+
+def get_daily_usage():
+    """Runaway guards' view of today (UTC): cycles per mode, agent wall time,
+    tokens. Interrupted/failed runs count too, so a crash loop is bounded."""
+    day = _utc_day_start()
+    rows = execute(
+        "SELECT COALESCE(mode, 'process') AS mode, COUNT(*) AS n, "
+        "       COALESCE(SUM(EXTRACT(EPOCH FROM (COALESCE(ended_at, NOW()) - started_at))), 0) AS secs "
+        "FROM dream_log WHERE started_at >= %s GROUP BY COALESCE(mode, 'process')",
+        (day,), fetch='all') or []
+    cycles = {r['mode']: int(r['n']) for r in rows}
+    agent_seconds = sum(float(r['secs'] or 0) for r in rows)
+    tok = execute(
+        "SELECT COALESCE(SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)), 0) AS t "
+        "FROM diagnostics WHERE timestamp >= %s",
+        (day,), fetch='one')
+    return {
+        "cycles": cycles,
+        "agent_minutes": round(agent_seconds / 60.0, 1),
+        "tokens": int(tok['t']) if tok else 0,
+        "cost_estimate_usd": round(get_daily_cost(), 4),
+        "day_start_utc": day.isoformat(),
+    }
+
+
+def check_daily_limits(mode):
+    """Replacement for the retired dollar cap. Returns (ok, reason).
+
+    Three ceilings, all from the `limits` config section (0 disables one):
+      limits.max_<mode>_per_day        cycles of this mode since UTC midnight
+      limits.max_agent_minutes_per_day summed agent wall time, all modes
+      limits.max_tokens_per_day        input+output tokens, all modes
+    """
+    usage = get_daily_usage()
+    key = {'process': 'process', 'ruminate': 'ruminate',
+           'solo_work': 'solo_work', 'archaeologize': 'archaeologize'}.get(mode, 'process')
+    max_cycles = cfg(f'limits.max_{key}_per_day')
+    ran = usage['cycles'].get(mode, 0)
+    if max_cycles and ran >= max_cycles:
+        return False, f"Daily limit: {mode} ran {ran}/{max_cycles} times today (UTC)"
+    max_minutes = cfg('limits.max_agent_minutes_per_day')
+    if max_minutes and usage['agent_minutes'] >= max_minutes:
+        return False, (f"Daily limit: {usage['agent_minutes']:.0f}/{max_minutes} agent minutes "
+                       f"used today (UTC)")
+    max_tokens = cfg('limits.max_tokens_per_day')
+    if max_tokens and usage['tokens'] >= max_tokens:
+        return False, f"Daily limit: {usage['tokens']:,}/{max_tokens:,} tokens used today (UTC)"
+    return True, ""
 
 
 def should_solo_work():
@@ -776,7 +831,6 @@ def should_solo_work():
     meaningful graph, within budget.
     """
     sched = CONFIG.get('scheduler', {})
-    budget = CONFIG.get('budget', {})
     stats = get_graph_stats()
 
     # Must have a meaningful graph to review
@@ -802,12 +856,10 @@ def should_solo_work():
             remaining = timedelta(minutes=own_cooldown_min) - elapsed
             return False, f"Solo-work cooldown active, {remaining.seconds // 60}m remaining"
 
-    # Budget check
-    daily_cost = get_daily_cost()
-    max_daily = cfg('budget.max_cost_per_day')
-    max_session = cfg('budget.max_cost_solo_work')
-    if daily_cost + max_session > max_daily:
-        return False, f"Budget: ${daily_cost:.2f} spent today, solo-work could exceed ${max_daily:.2f} cap"
+    # Daily runaway guards (cycles, agent minutes, tokens). The dollar cap is retired.
+    ok, reason = check_daily_limits('solo_work')
+    if not ok:
+        return False, reason
 
     return True, "Ready for solo-work"
 
@@ -819,7 +871,6 @@ def should_archaeologize():
     all in cooldown and the graph has meaningful SLTM content to review.
     """
     sched = CONFIG.get('scheduler', {})
-    budget = CONFIG.get('budget', {})
     stats = get_graph_stats()
 
     sltm_count = stats.get('sltm_count', 0)
@@ -842,11 +893,10 @@ def should_archaeologize():
             remaining = timedelta(minutes=own_cooldown_min) - elapsed
             return False, f"Archaeology cooldown active, {remaining.seconds // 60}m remaining"
 
-    daily_cost = get_daily_cost()
-    max_daily = cfg('budget.max_cost_per_day')
-    max_session = cfg('budget.max_cost_archaeology')
-    if daily_cost + max_session > max_daily:
-        return False, f"Budget: ${daily_cost:.2f} spent today, archaeology could exceed ${max_daily:.2f} cap"
+    # Daily runaway guards (cycles, agent minutes, tokens). The dollar cap is retired.
+    ok, reason = check_daily_limits('archaeologize')
+    if not ok:
+        return False, reason
 
     return True, f"Ready for archaeology ({sltm_count} SLTM nodes available)"
 
@@ -1069,13 +1119,40 @@ def apply_dream_operations(operations_json):
                         node_id = op.get('id')
                         note = op.get('note', '')
                         if node_id and note:
-                            cur.execute("""
-                                UPDATE nodes SET dream_notes = COALESCE(dream_notes, '[]'::jsonb) || %s::jsonb
-                                WHERE id = %s
-                            """, (json.dumps([{"note": note, "timestamp": datetime.now().isoformat()}]),
-                                  node_id))
-                            results.setdefault('dream_notes_added', []).append(
-                                f"{node_id}: {note[:60]}")
+                            # Duplicate guard: skip a note that restates one already on
+                            # this node within the dedup window (same cycle re-applying
+                            # its batch, or the next cycle re-flagging the same thing).
+                            # Only duplicates are dropped; new content always lands.
+                            cur.execute("SELECT dream_notes FROM nodes WHERE id = %s", (node_id,))
+                            _row = cur.fetchone()
+                            _existing = (_row[0] if _row and _row[0] else []) or []
+                            if isinstance(_existing, str):
+                                try:
+                                    _existing = json.loads(_existing)
+                                except (json.JSONDecodeError, TypeError):
+                                    _existing = []
+                            _window = timedelta(days=cfg('nudges.dedup_window_days'))
+                            _thr = cfg('nudges.dedup_similarity')
+                            _now = datetime.now(timezone.utc)
+                            _dup = None
+                            for _dn in _existing[-25:]:
+                                _p = _parse_dream_note(_dn)
+                                if _p['ts'] is not None and (_now - _p['ts']) > _window:
+                                    continue
+                                if is_near_duplicate(_p['text'], note, _thr):
+                                    _dup = _p['text']
+                                    break
+                            if _dup is not None:
+                                results.setdefault('dream_notes_deduped', []).append(
+                                    f"{node_id}: duplicate of existing note '{_dup[:50]}'")
+                            else:
+                                cur.execute("""
+                                    UPDATE nodes SET dream_notes = COALESCE(dream_notes, '[]'::jsonb) || %s::jsonb
+                                    WHERE id = %s
+                                """, (json.dumps([{"note": note, "timestamp": _now.isoformat()}]),
+                                      node_id))
+                                results.setdefault('dream_notes_added', []).append(
+                                    f"{node_id}: {note[:60]}")
 
                     elif op_type == 'suggest_pin':
                         # Dream cycle can suggest pins but never pin itself
@@ -1179,13 +1256,10 @@ def can_dream():
     if not ok:
         return False, reason
 
-    # Budget check
-    budget = CONFIG.get('budget', {})
-    daily_cost = get_daily_cost()
-    max_daily = cfg('budget.max_cost_per_day')
-    max_session = cfg('budget.max_cost_dream')
-    if daily_cost + max_session > max_daily:
-        return False, f"Budget: ${daily_cost:.2f} spent today, dream could exceed ${max_daily:.2f} cap"
+    # Daily runaway guards (cycles, agent minutes, tokens). The dollar cap is retired.
+    ok, reason = check_daily_limits('process')
+    if not ok:
+        return False, reason
 
     return True, "Ready to dream"
 
@@ -1221,129 +1295,14 @@ def should_ruminate():
             remaining = timedelta(minutes=own_cooldown_min) - elapsed
             return False, f"Rumination cooldown active, {remaining.seconds // 60}m remaining"
 
-    # Budget check
-    budget = CONFIG.get('budget', {})
-    daily_cost = get_daily_cost()
-    max_daily = cfg('budget.max_cost_per_day')
-    max_session = cfg('budget.max_cost_rumination')
-    if daily_cost + max_session > max_daily:
-        return False, f"Budget: ${daily_cost:.2f} spent today, rumination could exceed ${max_daily:.2f} cap"
+    # Daily runaway guards (cycles, agent minutes, tokens). The dollar cap is retired.
+    ok, reason = check_daily_limits('ruminate')
+    if not ok:
+        return False, reason
 
     return True, "Ready to ruminate"
 
 
-def _solo_work_recovery_call(original_output, dream_id):
-    """Make a compact follow-up call to extract findings when solo-work hits max_turns.
-    
-    The original session did real work (web searches, file reads) but ran out of turns
-    before producing the findings JSON. This recovery call gets a short summary.
-    """
-    # Extract whatever text we can from the original output
-    if isinstance(original_output, dict):
-        raw_text = original_output.get('result') or original_output.get('raw') or ''
-        if not raw_text:
-            raw_text = str(original_output)
-    else:
-        raw_text = str(original_output)
-
-    # Truncate to avoid blowing context on the recovery call
-    raw_text = raw_text[:8000]
-
-    recovery_prompt = f"""You were running a solo-work session but ran out of turns before producing your findings JSON.
-
-Here is whatever output was captured from your session:
-
-{raw_text}
-
-Based on what you explored, produce a findings JSON. If you genuinely cannot reconstruct
-what you investigated, produce a minimal honest entry. Output exactly ONE JSON block:
-
-```json
-{{
-  "summary": "What you investigated and what stood out",
-  "findings": [
-    {{
-      "title": "Finding title",
-      "description": "What you found",
-      "category": "project|infrastructure|idea|research",
-      "significance": "notable|interesting|important",
-      "related_nodes": [],
-      "stm_observation": "Concise observation for dream cycle integration"
-    }}
-  ],
-  "threads": "What to pick up next time",
-  "meta": {{
-    "pinned_nodes_reviewed": [],
-    "entities_examined": 0,
-    "repos_reviewed": [],
-    "web_searches": 0,
-    "recovery": true
-  }}
-}}
-```"""
-
-    api_key = get_api_key()
-    if not api_key:
-        return None
-
-    try:
-        model = cfg('api.model')
-        client = anthropic.Anthropic(api_key=api_key)
-        response = client.messages.create(
-            model=model,
-            max_tokens=2048,
-            messages=[{"role": "user", "content": recovery_prompt}],
-        )
-        result_text = response.content[0].text if response.content else ""
-        return extract_json_from_output({"result": result_text})
-
-    except Exception as e:
-        logger.error(f"Solo-work recovery exception: {e}")
-        return None
-
-
-
-def _get_max_tokens_for_mode(mode: str) -> int:
-    """Return max_tokens for a given dream mode.
-    
-    Values can be overridden in config.yaml under api.max_tokens_per_mode.
-    Defaults match the per-mode output requirements:
-      process/solo_work need room for full operations JSON;
-      ruminate/archaeologize produce focused, shorter output.
-    """
-    defaults = {
-        'process':       16000,
-        'ruminate':       8000,
-        'solo_work':     16000,
-        'archaeologize':  4000,
-    }
-    per_mode = CONFIG.get('api', {}).get('max_tokens_per_mode', {})
-    return per_mode.get(mode, defaults.get(mode, 8000))
-
-
-def _calculate_cost(usage: dict, model: str) -> float:
-    """Estimate USD cost from a usage dict {input_tokens, output_tokens}.
-    
-    Uses published Anthropic pricing.  Returns 0.0 on any error — cost
-    estimation should never crash the dream cycle.
-    """
-    # USD per million tokens: (input_cost, output_cost)
-    _PRICING = {
-        'claude-sonnet-4-20250514':    (3.00, 15.00),
-        'claude-opus-4-6':             (15.00, 75.00),
-        'claude-haiku-4-5-20251001':   (0.25,  1.25),
-    }
-    try:
-        in_cost, out_cost = _PRICING.get(model, (3.00, 15.00))
-        return (
-            usage.get('input_tokens', 0) * in_cost +
-            usage.get('output_tokens', 0) * out_cost
-        ) / 1_000_000
-    except Exception:
-        return 0.0
-
-
-# ── Agent dispatch configuration ────────────────────────────────────────
 AGENT_MAP = {
     'process':      'quies-consolidator',
     'ruminate':     'quies-ruminator',
@@ -1366,6 +1325,28 @@ AGENT_TIMEOUT = {
 }
 
 AGENT_TOOL_ALLOWLIST = "mcp__somnia__*,mcp__vigil__*,mcp__fabrica__*,WebSearch,WebFetch,Read,Write,Bash"
+
+
+# Operations the agent applied through /apply_operations, keyed by dream_id.
+# run_consolidation pops this at dream end so dream_log carries real id lists
+# instead of a graph-count diff (REVIEW.md H-2).
+_DREAM_OPS: dict = {}
+_DREAM_OPS_LOCK = threading.Lock()
+
+
+def _accumulate_dream_ops(dream_id, results):
+    if not dream_id or not isinstance(results, dict):
+        return
+    with _DREAM_OPS_LOCK:
+        acc = _DREAM_OPS.setdefault(dream_id, {})
+        for k, v in results.items():
+            if isinstance(v, list):
+                acc.setdefault(k, []).extend(v)
+
+
+def _pop_dream_ops(dream_id):
+    with _DREAM_OPS_LOCK:
+        return _DREAM_OPS.pop(dream_id, None)
 
 
 def _mode_to_budget_key(mode: str) -> str:
@@ -1539,9 +1520,15 @@ def run_consolidation(dry_run=False, mode='process', budget_override=None):
     through the gated somnia_apply_operations tool, and returns a
     summary report. This function handles dispatch, logging, and
     post-processing (dream_log, diagnostics, sticky notes, portal).
+
+    Order matters: the dream_log row is inserted before dispatch (with
+    interrupted=TRUE as an in-progress marker) so agent_runs.dream_id can
+    reference it, then updated with the outcome. Operation lists come from
+    what the agent actually applied through /apply_operations (see
+    _accumulate_dream_ops); the graph-count diff is only a fallback.
     """
     dream_id = str(uuid.uuid4())
-    started_at = datetime.now().isoformat()
+    started_at = datetime.now(timezone.utc).isoformat()
     graph_stats_before = get_graph_stats()
 
     if dry_run:
@@ -1551,9 +1538,15 @@ def run_consolidation(dry_run=False, mode='process', budget_override=None):
             "graph_stats": graph_stats_before,
         }
 
-    # ── Dispatch agent ──────────────────────────────────────────────────
     agent_name = AGENT_MAP.get(mode, 'unknown')
     run_id = str(uuid.uuid4())
+
+    # ── dream_log first (agent_runs has a foreign key to it) ─────────────
+    execute("""
+        INSERT INTO dream_log (id, started_at, ended_at, interrupted, mode, summary)
+        VALUES (%s, %s, NULL, TRUE, %s, %s)
+    """, (dream_id, started_at, mode, f'[{mode}] in progress'))
+    _pop_dream_ops(dream_id)  # start with a clean accumulator
 
     log_event('info', mode.replace('process', 'dream'),
               f'Dispatching agent: {agent_name}',
@@ -1580,10 +1573,11 @@ def run_consolidation(dry_run=False, mode='process', budget_override=None):
               json.dumps(dispatch_params)))
     except Exception as _ar_err:
         logger.warning(f"agent_runs INSERT failed (non-fatal): {_ar_err}")
+        log_event('warning', 'dream', f'agent_runs INSERT failed: {_ar_err}', dream_id=dream_id)
 
     agent_result = _dispatch_quies_agent(mode, dream_id, budget_override)
 
-    ended_at = datetime.now().isoformat()
+    ended_at = datetime.now(timezone.utc).isoformat()
     duration_seconds = agent_result.get('duration_seconds', 0)
     cost_usd = agent_result.get('cost_usd', 0.0)
     summary = agent_result.get('result_text', '')[:2000]
@@ -1608,15 +1602,16 @@ def run_consolidation(dry_run=False, mode='process', budget_override=None):
               run_id))
     except Exception as _ar_err:
         logger.warning(f"agent_runs UPDATE failed (non-fatal): {_ar_err}")
+        log_event('warning', 'dream', f'agent_runs UPDATE failed: {_ar_err}', dream_id=dream_id)
 
     # ── Handle errors ───────────────────────────────────────────────────
     if agent_result.get('error'):
         error_msg = agent_result['error']
         execute("""
-            INSERT INTO dream_log (id, started_at, ended_at, interrupted, mode, summary)
-            VALUES (%s, %s, %s, TRUE, %s, %s)
-        """, (dream_id, started_at, ended_at, mode,
-              f'[{mode}] Agent error: {error_msg[:500]}'))
+            UPDATE dream_log SET ended_at = %s, interrupted = TRUE, summary = %s
+            WHERE id = %s
+        """, (ended_at, f'[{mode}] Agent error: {error_msg[:500]}', dream_id))
+        _pop_dream_ops(dream_id)
 
         log_event('error', mode.replace('process', 'dream'),
                   f'Agent dispatch failed: {error_msg}',
@@ -1630,37 +1625,52 @@ def run_consolidation(dry_run=False, mode='process', budget_override=None):
             "duration_seconds": duration_seconds,
         }
 
-    # ── Compute graph diff ──────────────────────────────────────────────
-    # Agent applied its own operations via MCP; we infer counts from the diff
+    # ── Operations actually applied (fallback: graph diff) ──────────────
     graph_stats_after = get_graph_stats()
-    nodes_delta = graph_stats_after['node_count'] - graph_stats_before['node_count']
-    edges_delta = graph_stats_after['edge_count'] - graph_stats_before['edge_count']
-    inbox_delta = graph_stats_before['inbox_pending'] - graph_stats_after['inbox_pending']
+    applied = _pop_dream_ops(dream_id)
+    if applied:
+        op_results = {
+            "nodes_created": applied.get('nodes_created', []),
+            "edges_created": applied.get('edges_created', []),
+            "edges_reinforced": applied.get('edges_reinforced', []),
+            "inbox_processed": applied.get('inbox_processed', []),
+            "errors": applied.get('errors', []),
+        }
+        for extra in ('nodes_updated', 'decay_adjusted', 'dream_notes_added',
+                      'dream_notes_deduped', 'pin_suggestions', 'prune_suggestions',
+                      'sovereignty_blocked'):
+            if applied.get(extra):
+                op_results[extra] = applied[extra]
+        ops_source = 'applied'
+    else:
+        nodes_delta = graph_stats_after['node_count'] - graph_stats_before['node_count']
+        edges_delta = graph_stats_after['edge_count'] - graph_stats_before['edge_count']
+        inbox_delta = graph_stats_before['inbox_pending'] - graph_stats_after['inbox_pending']
+        op_results = {
+            "nodes_created": ['_'] * max(0, nodes_delta),
+            "edges_created": ['_'] * max(0, edges_delta),
+            "edges_reinforced": [],
+            "inbox_processed": ['_'] * max(0, inbox_delta),
+            "errors": [],
+        }
+        ops_source = 'graph_diff'
 
-    op_results = {
-        "nodes_created": ['_'] * max(0, nodes_delta),
-        "edges_created": ['_'] * max(0, edges_delta),
-        "edges_reinforced": [],
-        "inbox_processed": ['_'] * max(0, inbox_delta),
-        "errors": [],
-    }
-
-    # ── Log dream ───────────────────────────────────────────────────────
     nodes_ct = len(op_results['nodes_created'])
     edges_ct = len(op_results['edges_created'])
+    reinforced_ct = len(op_results['edges_reinforced'])
     inbox_ct = len(op_results['inbox_processed'])
 
+    # ── Finalize dream_log ──────────────────────────────────────────────
     execute("""
-        INSERT INTO dream_log (
-            id, started_at, ended_at, interrupted,
-            mode, summary, reflections,
-            nodes_created, edges_created, edges_reinforced
-        ) VALUES (%s, %s, %s, FALSE, %s, %s, %s, %s, %s, %s)
-    """, (dream_id, started_at, ended_at, mode,
-          f"[{mode}] {summary[:500]}", '',
-          json.dumps(list(range(nodes_ct))),
-          json.dumps(list(range(edges_ct))),
-          json.dumps([])))
+        UPDATE dream_log SET
+            ended_at = %s, interrupted = FALSE, summary = %s, reflections = %s,
+            nodes_created = %s, edges_created = %s, edges_reinforced = %s
+        WHERE id = %s
+    """, (ended_at, f"[{mode}] {summary[:500]}", '',
+          json.dumps(op_results['nodes_created']),
+          json.dumps(op_results['edges_created']),
+          json.dumps(op_results['edges_reinforced']),
+          dream_id))
 
     activity_type = {'ruminate': 'rumination', 'solo_work': 'solo_work',
                      'archaeologize': 'archaeology'}.get(mode, 'dream')
@@ -1668,8 +1678,10 @@ def run_consolidation(dry_run=False, mode='process', budget_override=None):
         "dream_id": dream_id,
         "nodes_created": nodes_ct,
         "edges_created": edges_ct,
+        "edges_reinforced": reinforced_ct,
         "duration_seconds": duration_seconds,
         "cost_usd": cost_usd,
+        "ops_source": ops_source,
     })
 
     # ── Diagnostics ─────────────────────────────────────────────────────
@@ -1678,7 +1690,8 @@ def run_consolidation(dry_run=False, mode='process', budget_override=None):
                     cli_output=agent_result.get('cli_json'),
                     exit_code=agent_result.get('exit_code', 0),
                     duration_ms=duration_seconds * 1000,
-                    op_results=op_results)
+                    op_results=op_results,
+                    notes=f"ops_source={ops_source}")
 
     # ── Sticky notes ────────────────────────────────────────────────────
     try:
@@ -1703,10 +1716,13 @@ def run_consolidation(dry_run=False, mode='process', budget_override=None):
     # ── Log completion ──────────────────────────────────────────────────
     log_event('info', mode.replace('process', 'dream'),
               f'Agent cycle complete: +{nodes_ct} nodes, '
-              f'+{edges_ct} edges, ${cost_usd:.4f}',
+              f'+{edges_ct} edges, {reinforced_ct} reinforced ({ops_source}), '
+              f'${cost_usd:.4f} est.',
               {'duration_seconds': duration_seconds, 'cost_usd': cost_usd,
                'nodes_created': nodes_ct,
-               'edges_created': edges_ct},
+               'edges_created': edges_ct,
+               'edges_reinforced': reinforced_ct,
+               'ops_source': ops_source},
               dream_id=dream_id)
 
     return {
@@ -1716,9 +1732,9 @@ def run_consolidation(dry_run=False, mode='process', budget_override=None):
         "operations": {
             "nodes_created": nodes_ct,
             "edges_created": edges_ct,
-            "edges_reinforced": 0,
+            "edges_reinforced": reinforced_ct,
             "inbox_processed": inbox_ct,
-            "errors": [],
+            "errors": op_results.get('errors', []),
         },
         "graph_before": graph_stats_before,
         "graph_after": graph_stats_after,
@@ -1729,7 +1745,6 @@ def run_consolidation(dry_run=False, mode='process', budget_override=None):
         "cost_usd": cost_usd,
         "summary": summary,
     }
-
 
 
 def run_dream_session(
@@ -2683,8 +2698,7 @@ def _build_portal_health():
     """Build the somnia_health dict — graph stats + budget + error counts."""
     stats = get_graph_stats()
     daily_cost = get_daily_cost()
-    budget_cfg = CONFIG.get('budget', {})
-    daily_cap = cfg('budget.max_cost_per_day')
+    usage = get_daily_usage()
 
     error_rows = execute(
         "SELECT level, COUNT(*) as count FROM system_log "
@@ -2714,7 +2728,9 @@ def _build_portal_health():
         "warnings_24h": error_counts.get('warning', 0),
         "last_dream_at": last_dream_at,
         "daily_cost_usd": round(daily_cost, 4),
-        "daily_cap_usd": round(daily_cap, 2),
+        "cycles_today": sum(usage['cycles'].values()),
+        "agent_minutes_today": usage['agent_minutes'],
+        "tokens_today": usage['tokens'],
         "dreams_last_7d": int(dreams_7d),
     }
 
@@ -2930,7 +2946,7 @@ def _d_process_stm(state: dict) -> float:
 
     Replicates can_dream()'s hard-gate behavior:
       - inbox below min_inbox_items              → 0
-      - projected daily cost exceeds cap         → 0
+      - daily cycle/minute/token limit reached   → 0
       - global cooldown still active             → 0
     Otherwise ramps linearly from 0.3 (at min_items) to 1.0 (at ≥60 items,
     the consolidation batch size).
@@ -2940,12 +2956,10 @@ def _d_process_stm(state: dict) -> float:
     if inbox < min_items:
         return 0.0
 
-    # Budget gate — same math as can_dream()
+    # Daily runaway guards (cycles / agent minutes / tokens), same as can_dream()
     try:
-        daily = get_daily_cost()
-        max_daily = cfg('budget.max_cost_per_day')
-        max_session = cfg('budget.max_cost_dream')
-        if daily + max_session > max_daily:
+        ok, _ = check_daily_limits('process')
+        if not ok:
             return 0.0
     except Exception:
         pass
@@ -3337,9 +3351,9 @@ def status():
         "auth": {"type": auth_type, "configured": token is not None},
         "graph": stats, "activity": activity,
         "budget": {
-            "daily_cost": round(daily_cost, 4),
-            "daily_cap": cfg('budget.max_cost_per_day'),
-            "remaining": round(cfg('budget.max_cost_per_day') - daily_cost, 4)
+            "daily_cost": round(daily_cost, 4),   # CLI estimate, informational only
+            "usage": get_daily_usage(),
+            "limits": cfg_section('limits'),
         },
         "last_dream": {
             "id": last['id'] if last else None,
@@ -3678,6 +3692,7 @@ def session_dashboard():
             resolution_freshness_days=ncfg.get('resolution_freshness_days', 7),
             max_per_node=ncfg.get('max_per_node', 3),
             dedup=ncfg.get('dedup', True),
+            dedup_similarity=ncfg.get('dedup_similarity', 0.6),
         ))
 
     # Check activity stats for context
@@ -4268,6 +4283,7 @@ def apply_operations_endpoint():
     try:
         results = apply_dream_operations({"operations": operations})
         if dream_id:
+            _accumulate_dream_ops(dream_id, results)
             log_event('info', 'agent-ops',
                       f'Agent applied {len(operations)} operations',
                       {'dream_id': dream_id, 'results': results},
@@ -4446,7 +4462,6 @@ def debug_cli_test():
     # Test with --print --output-format json (production mode)
     cmd = ["claude", "-p", test_prompt, "--print", "--output-format", "json",
            "--dangerously-skip-permissions",
-           "--model", cfg('api.model'),
            "--max-turns", "1"]
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=300, env=env)
     try:
@@ -4465,7 +4480,6 @@ def debug_cli_test():
     # Test with --output-format json only (no --print)
     cmd2 = ["claude", "-p", test_prompt, "--output-format", "json",
             "--dangerously-skip-permissions",
-            "--model", cfg('api.model'),
             "--max-turns", "1"]
     r2 = subprocess.run(cmd2, capture_output=True, text=True, timeout=300, env=env)
     try:
@@ -4484,7 +4498,6 @@ def debug_cli_test():
     # Test with --print only (raw text)
     cmd3 = ["claude", "-p", test_prompt, "--print",
             "--dangerously-skip-permissions",
-            "--model", cfg('api.model'),
             "--max-turns", "1"]
     r3 = subprocess.run(cmd3, capture_output=True, text=True, timeout=300, env=env)
     results['print_only'] = {
@@ -4504,7 +4517,12 @@ def debug_cli_test():
 
 @app.route("/search", methods=["GET"])
 def search_nodes():
-    """Full-text search across both LTM and STM using PostgreSQL tsvector."""
+    """Full-text search across STM, LTM and (when LTM is thin) SLTM.
+
+    Ranking (REVIEW.md H-6): terms are AND-joined first; only when that is
+    thin does an OR pass run, and OR hits must clear search.min_rank_fallback.
+    Tokens shorter than search.min_token_length are dropped. Layer failures
+    are reported in the "errors" field instead of being swallowed."""
     query = request.args.get("q")
     if not query:
         return jsonify({"error": "Query parameter 'q' required"}), 400
@@ -4515,56 +4533,66 @@ def search_nodes():
     query = query.replace('+', ' ')
     limit = request.args.get("limit", 20, type=int)
 
-    # Convert query to tsquery format — use OR so partial matches surface,
-    # ts_rank ensures nodes matching more terms sort higher
-    ts_query = ' | '.join(word for word in query.split() if word)
+    # Tokenise: alphanumeric runs only (no tsquery syntax can leak through),
+    # drop very short tokens such as the "x" in "Xbox Series X" that used to
+    # match hundreds of unrelated nodes.
+    min_len = cfg('search.min_token_length')
+    tokens = [w for w in re.split(r'[^0-9A-Za-z]+', query) if len(w) >= min_len]
+    if not tokens:
+        return jsonify({"query": query, "count": 0, "stm_count": 0, "ltm_count": 0,
+                        "sltm_count": 0, "nodes": [], "errors": [],
+                        "note": "no searchable tokens"})
+    and_query = ' & '.join(tokens)
+    or_query = ' | '.join(tokens)
+    min_rank = cfg('search.min_rank_fallback')
+    errors = []
 
-    ltm_nodes = []
-    try:
-        rows = execute("""
-            SELECT *, 'ltm' as memory_layer_result,
-                   ts_rank(search_vector, to_tsquery('english', %s)) as rank
-            FROM nodes
-            WHERE search_vector @@ to_tsquery('english', %s)
-              AND memory_layer = 'ltm'
-            ORDER BY rank DESC LIMIT %s
-        """, (ts_query, ts_query, limit), fetch='all')
-        ltm_nodes = _serialize_rows(rows)
-    except Exception as e:
-        logger.warning(f"LTM search failed: {e}")
+    def _layer(table, layer_label, where_extra, params_extra):
+        """AND-first search of one layer. If that is thin and the query has
+        several terms, fall back to OR but keep only hits above the rank floor."""
+        found, seen = [], set()
 
-    # If LTM results are sparse, dip into SLTM for faded memories
-    sltm_nodes = []
-    if len(ltm_nodes) < 3:
-        try:
-            rows = execute("""
-                SELECT *, 'sltm' as memory_layer_result,
-                       ts_rank(search_vector, to_tsquery('english', %s)) as rank
-                FROM nodes
-                WHERE search_vector @@ to_tsquery('english', %s)
-                  AND memory_layer = 'sltm'
+        def _run(tsq, floor):
+            rows = execute(f"""
+                SELECT *, %s AS memory_layer_result,
+                       ts_rank(search_vector, to_tsquery('english', %s)) AS rank
+                FROM {table}
+                WHERE search_vector @@ to_tsquery('english', %s) {where_extra}
                 ORDER BY rank DESC LIMIT %s
-            """, (ts_query, ts_query, limit), fetch='all')
-            sltm_nodes = _serialize_rows(rows)
-        except Exception as e:
-            logger.warning(f"SLTM search failed: {e}")
+            """, (layer_label, tsq, tsq, *params_extra, limit), fetch='all') or []
+            for r in _serialize_rows(rows):
+                if r.get('id') in seen:
+                    continue
+                if floor is not None and float(r.get('rank') or 0) < floor:
+                    continue
+                seen.add(r.get('id'))
+                found.append(r)
 
-    stm_nodes = []
-    try:
-        rows = execute("""
-            SELECT *, 'stm' as memory_layer,
-                   ts_rank(search_vector, to_tsquery('english', %s)) as rank
-            FROM stm_nodes
-            WHERE search_vector @@ to_tsquery('english', %s)
-            ORDER BY rank DESC LIMIT %s
-        """, (ts_query, ts_query, limit), fetch='all')
-        stm_nodes = _serialize_rows(rows)
-    except Exception as e:
-        logger.warning(f"STM search failed: {e}")
+        _run(and_query, None)
+        if len(found) < limit and len(tokens) > 1:
+            _run(or_query, min_rank)
+        return found[:limit]
+
+    def _safe(label, *args):
+        try:
+            return _layer(*args)
+        except Exception as e:
+            errors.append(f"{label}: {e}")
+            logger.warning(f"{label} search failed: {e}")
+            log_event('warning', 'search', f'{label} search failed: {e}', {'query': query[:200]})
+            return []
+
+    ltm_nodes = _safe('LTM', 'nodes', 'ltm', "AND memory_layer = %s", ('ltm',))
+    # If LTM results are sparse, dip into SLTM for faded memories
+    sltm_nodes = _safe('SLTM', 'nodes', 'sltm', "AND memory_layer = %s", ('sltm',)) \
+        if len(ltm_nodes) < 3 else []
+    stm_nodes = _safe('STM', 'stm_nodes', 'stm', "", ())
 
     all_nodes = stm_nodes + ltm_nodes + sltm_nodes
 
-    # Heat map: warm up nodes that were recalled (promotes SLTM→LTM too)
+    # Heat map: warm up nodes that were recalled (promotes SLTM to LTM too).
+    # Only relevant hits reach this point now, so irrelevant nodes are no
+    # longer warmed by every recall.
     recalled_ids = [n.get('id') for n in ltm_nodes + sltm_nodes if n.get('id')]
     if recalled_ids:
         warm_nodes(recalled_ids, delta=0.02)
@@ -4575,7 +4603,8 @@ def search_nodes():
         "stm_count": len(stm_nodes),
         "ltm_count": len(ltm_nodes),
         "sltm_count": len(sltm_nodes),
-        "nodes": all_nodes
+        "nodes": all_nodes,
+        "errors": errors,
     })
 
 
@@ -4806,11 +4835,14 @@ def dashboard():
         nudges = []
 
     # ── Budget ──
-    daily_cost = get_daily_cost()
-    cfg = load_config()
-    daily_cap = cfg.get('budget', {}).get('daily_cap', 2.0)
-    budget_pct = min(int(daily_cost / max(daily_cap, 0.0001) * 100), 100)
+    usage = get_daily_usage()
+    limits = cfg_section('limits')
+    daily_cost = usage['cost_estimate_usd']
+    max_minutes = limits.get('max_agent_minutes_per_day') or 0
+    max_tokens = limits.get('max_tokens_per_day') or 0
+    budget_pct = min(int(usage['agent_minutes'] / max(max_minutes, 0.0001) * 100), 100) if max_minutes else 0
     budget_color = '#3fb950' if budget_pct < 60 else '#d29922' if budget_pct < 85 else '#f85149'
+    cycles_str = ", ".join(f"{k} {v}" for k, v in sorted(usage['cycles'].items())) or "none yet"
 
     # ── Helpers ──
     def pct(n): return round(n / total_ltm * 100)
@@ -4960,15 +4992,17 @@ def dashboard():
     </div>
   </div>
 
-  <!-- Budget -->
+  <!-- Daily limits -->
   <div class="card">
-    <div class="card-title">Daily Budget</div>
+    <div class="card-title">Daily Limits (UTC)</div>
     <div style="display:flex;justify-content:space-between;align-items:baseline">
-      <span style="font-size:1.6rem;font-weight:700;color:{budget_color}">${daily_cost:.4f}</span>
-      <span class="muted">/ ${daily_cap:.2f} cap</span>
+      <span style="font-size:1.6rem;font-weight:700;color:{budget_color}">{usage['agent_minutes']:.0f}</span>
+      <span class="muted">/ {max_minutes} agent min</span>
     </div>
     <div class="budget-track"><div class="budget-fill" style="width:{budget_pct}%;background:{budget_color}"></div></div>
-    <div class="muted" style="font-size:0.78rem;margin-top:0.3rem">{budget_pct}% used &nbsp;·&nbsp; ${daily_cap - daily_cost:.4f} remaining</div>
+    <div class="muted" style="font-size:0.78rem;margin-top:0.3rem">cycles: {cycles_str}</div>
+    <div class="muted" style="font-size:0.78rem">tokens: {usage['tokens']:,} / {max_tokens:,}</div>
+    <div class="muted" style="font-size:0.78rem">CLI cost estimate: ${daily_cost:.4f} (informational)</div>
   </div>
 
   <!-- Heat Map -->

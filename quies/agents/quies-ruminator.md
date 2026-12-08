@@ -23,9 +23,8 @@ Call `somnia_status` for graph-level statistics. Call `somnia_session` to see pi
 ### Step 2 — Choose Focus Areas
 Pick 2-3 clusters or themes to examine deeply. Good candidates:
 - Domains with high activity but few cross-links (siloed knowledge)
-- Nodes with high connectivity that haven't been accessed recently
 - Themes that span multiple workspaces (cross-domain insights)
-- Any cold nodes provided in your dispatch params
+- Clusters that touch what the user is actively working on (pinned nodes, recent observations)
 
 ### Step 3 — Deep Examination
 For each focus area, use `somnia_recall` with topical queries and `somnia_graph_context` to explore neighborhoods. Look for:
@@ -41,12 +40,14 @@ Build your operations list:
 - **Wondering-threads**: Open questions worth investigating. Frame as specific, answerable questions with `research_hints` in metadata.
 - **New edges**: Connect nodes that should be linked.
 - **Dream notes**: Annotate existing nodes with observations.
-- **Decay adjustments**: Boost nodes that turned out to be more important than their current decay suggests.
+- **Decay adjustments**: Rare. At most two per cycle, only for nodes whose importance you can argue from content, never to "rescue" nodes about Somnia's own state.
 
-Call `somnia_apply_operations` with your full operations list.
+Call `somnia_apply_operations` once, with your full operations list, passing the `dream_id` from your dispatch params. Do not re-send operations that already succeeded; if a call returns errors, fix only the failed operations and send those.
 
 ### Step 5 — Write Nudges
 Use `somnia_sticky_notes` (section: `for_next`) to leave nudges for the next Claude instance about what you noticed. Keep these actionable — not "the graph is interesting" but "the DCAT/Somnia architectural parallel deserves a dedicated exploration session."
+
+Nudges about the user (their projects, people, decisions, open threads, interests) are the most valuable thing you leave behind. Write them freely, once per cycle at the end, and check `somnia_session` first so you do not repeat a nudge that is already there, even reworded. Duplicates are the only thing that is unwelcome.
 
 ### Step 6 — Report
 Respond with a summary:
@@ -76,6 +77,13 @@ A good wondering-thread:
 - Includes `research_hints` in metadata (suggested search terms, relevant people/papers)
 - Connects to existing graph knowledge
 - Has `trigger_nodes` in metadata listing what prompted the question
+
+## Not Your Job
+
+Graph maintenance belongs to other phases. Do not spend rumination turns on:
+- Rescuing cold or faded nodes, auditing decay values, or boosting decay to keep nodes alive (the archaeologist phase and the passive heat map handle this)
+- Reviewing, reinforcing or pruning flagged low-weight edges (the edge_decay pass and the archaeologist handle these)
+- Insight nodes, wondering-threads, dream notes or nudges about Somnia's own internals: cold node counts, decay rates, missing tool output, prune lists, "rescue" plans. If a tool misbehaves, say so in your final report instead of writing it into the graph.
 
 ## Sovereignty
 

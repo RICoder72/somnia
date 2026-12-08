@@ -239,7 +239,9 @@ def _build_manifest(source: str = "somnia_provision") -> dict:
         "warnings_24h": status.get("warnings_24h", 0),
         "last_dream_at": last_dream.get("ended_at", ""),
         "daily_cost_usd": round(budget.get("daily_cost", 0), 4),
-        "daily_cap_usd": round(budget.get("daily_cap", 2.0), 2),
+        "cycles_today": sum(((budget.get("usage") or {}).get("cycles") or {}).values()),
+        "agent_minutes_today": (budget.get("usage") or {}).get("agent_minutes", 0),
+        "tokens_today": (budget.get("usage") or {}).get("tokens", 0),
     }
 
     # Count dreams last 7 days
@@ -367,6 +369,11 @@ def somnia_recall(
     relevant context. Be liberal with recalls — they're cheap and the
     payoff is better, more informed responses.
 
+    Every result line starts with the node ID in square brackets. Use those
+    IDs in somnia_apply_operations (create_edge, reinforce_edge,
+    append_dream_note, synthesized_from, trigger_nodes) and
+    somnia_graph_context. Never guess an ID.
+
     Args:
         query: Topic or keywords to search for
         limit: Maximum number of results (default 10)
@@ -375,10 +382,13 @@ def somnia_recall(
     _record_activity("recall", {"query": query})
 
     if "error" in result:
-        return f"No memories found for '{query}'"
+        return f"Recall FAILED for '{query}' (search endpoint error): {result['error']}"
 
     nodes = result.get("nodes", [])
     if not nodes:
+        errs = result.get("errors") or []
+        if errs:
+            return f"Recall FAILED for '{query}' (search layer error): {'; '.join(errs)}"
         return f"No memories found for '{query}'"
 
     stm_count = result.get("stm_count", 0)
@@ -394,7 +404,7 @@ def somnia_recall(
         if memory_layer == "stm":
             captured = node.get("captured_at", "")
             domain = node.get("domain", "")
-            lines.append(f"[RECENT] {content}")
+            lines.append(f"[RECENT] [{node.get('id', '')}] {content}")
             extras = []
             if domain:
                 extras.append(f"domain={domain}")
@@ -404,7 +414,7 @@ def somnia_recall(
                 lines.append(f"  ({', '.join(extras)})")
         elif memory_layer == "sltm":
             node_type = node.get("type", "unknown")
-            lines.append(f"🌫️ [faded/{node_type}] {content}")
+            lines.append(f"🌫️ [faded/{node_type}] [{node.get('id', '')}] {content}")
             lines.append(f"  (faded memory — recalled, warming back up)")
         else:
             node_type = node.get("type", "unknown")
@@ -412,7 +422,7 @@ def somnia_recall(
             reinforcement = node.get("reinforcement_count", 1)
             pinned = node.get("pinned", False)
             prefix = "📌 " if pinned else ""
-            lines.append(f"{prefix}[{node_type}] {content}")
+            lines.append(f"{prefix}[{node_type}] [{node.get('id', '')}] {content}")
             extras = []
             if pinned:
                 extras.append("PINNED")
@@ -960,10 +970,15 @@ def somnia_status() -> str:
     ]
 
     if budget:
-        lines.append(
-            f"  Budget: ${budget.get('daily_cost', 0):.2f} / ${budget.get('daily_cap', 2.0):.2f} today"
-            f" (${budget.get('remaining', 0):.2f} remaining)"
-        )
+        usage = budget.get('usage') or {}
+        limits = budget.get('limits') or {}
+        cycles = usage.get('cycles') or {}
+        cyc = ", ".join(f"{k} {v}" for k, v in sorted(cycles.items())) or "none"
+        lines.append(f"  Today (UTC): cycles [{cyc}]; agent time {usage.get('agent_minutes', 0)} min"
+                     f" (limit {limits.get('max_agent_minutes_per_day', '?')});"
+                     f" tokens {usage.get('tokens', 0):,} (limit {limits.get('max_tokens_per_day', '?')})")
+        lines.append(f"  CLI cost estimate today: ${budget.get('daily_cost', 0):.2f}"
+                     f" (informational, not a gate)")
 
     dreams_since = activity.get('dreams_since_last_interaction', 0)
     last_interaction = activity.get('last_interaction')

@@ -276,8 +276,18 @@ def update_for_next_claude(message):
             now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
             new_entry = f"[{now}] {message.strip()}"
             existing = sections["for_next_claude"].strip()
-            # Keep last 3 entries
             existing_entries = [e for e in existing.split("\n\n") if e.strip()]
+            # Duplicate guard: a note that restates an existing entry (ignoring the
+            # timestamp prefix) is not added again. Only duplicates are dropped.
+            try:
+                from nudges import is_near_duplicate as _near
+                _strip = lambda e: e.split("] ", 1)[1] if e.startswith("[") and "] " in e else e
+                if any(_near(_strip(e), message.strip()) for e in existing_entries):
+                    logger.info("sticky_notes: for_next entry skipped as duplicate")
+                    return
+            except ImportError:
+                pass
+            # Keep last 3 entries
             combined = [new_entry] + existing_entries[:2]
             sections["for_next_claude"] = "\n\n".join(combined)
             NOTES_FILE.write_text(_render_notes(sections))

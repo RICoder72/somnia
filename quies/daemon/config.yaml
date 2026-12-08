@@ -3,8 +3,7 @@
 # All values can be overridden via environment variables using the
 # QUIES_ prefix with double-underscore section separators:
 #   QUIES_SCHEDULER__GLOBAL_COOLDOWN_MINUTES=120
-#   QUIES_BUDGET__MAX_COST_PER_DAY=3.00
-#   QUIES_API__MODEL=claude-sonnet-4-20250514
+#   QUIES_LIMITS__MAX_AGENT_MINUTES_PER_DAY=120
 #
 # Defaults for every parameter are defined in daemon/settings.py.
 # This file overrides those defaults; env vars override this file.
@@ -29,25 +28,38 @@ scheduler:
   sltm_opportunistic_probability: 0.30
   sltm_opportunistic_limit: 8
 
-# Budget & cost controls
+# Per-session USD figures (informational). All phases run through the Claude
+# Code CLI on the OAuth subscription; total_cost_usd is the CLI's token
+# estimate, not billing. These are passed to the agent as context and used by
+# manual session mode (somnia_dream with budget_override). The daily dollar
+# cap was retired in favour of the `limits` section below.
 budget:
-  max_cost_per_day: 2.00        # hard cap across all autonomous phases
-  max_cost_dream: 0.30          # per-session cap for processing dreams
-  max_cost_rumination: 0.30     # per-session cap for rumination
-  max_cost_solo_work: 1.00      # per-session cap for solo-work
-  max_cost_archaeology: 0.30    # per-session cap for archaeology
+  max_cost_dream: 0.30
+  max_cost_rumination: 0.30
+  max_cost_solo_work: 1.00
+  max_cost_archaeology: 0.30
 
-# API configuration
+# Runaway guards (replace the dollar cap). Counted since UTC midnight from
+# dream_log and diagnostics. 0 disables a limit. Failed/interrupted runs
+# count too, so a crash loop is bounded. Per-phase wall-time limits are
+# AGENT_TIMEOUT in somnia_daemon.py.
+limits:
+  max_process_per_day: 0          # unlimited; bounded by inbox depth + global cooldown
+  max_ruminate_per_day: 2
+  max_solo_work_per_day: 2
+  max_archaeologize_per_day: 1
+  max_agent_minutes_per_day: 90   # summed agent wall time, all phases
+  max_tokens_per_day: 4000000     # input + output tokens, all phases (observed peak ~2.4M/day)
+
+# Recall ranking
+search:
+  min_token_length: 2     # drop 1-character tokens ("x")
+  min_rank_fallback: 0.04 # OR-fallback hits below this ts_rank are discarded
+
+# API credential references (model and token limits live in quies/agents/*.md)
 api:
   credentials_ref: "op://Key Vault/Somnia Harvester API Key/password"
   oauth_credentials_ref: "op://Key Vault/Claude Code OAuth/credential"
-  model: "claude-sonnet-4-20250514"
-  max_tokens: 8192
-  max_tokens_per_mode:
-    process:       16000
-    ruminate:       8000
-    solo_work:     16000
-    archaeologize:  4000
 
 # Graph parameters
 graph:
@@ -60,6 +72,8 @@ nudges:
   resolution_freshness_days: 7  # a "RESOLVED" note surfaces only this long, then disappears
   max_per_node: 3               # cap nudges surfaced per pinned node
   dedup: true                   # collapse near-identical repeated notes into one with a counter
+  dedup_similarity: 0.6         # token-set Jaccard at/above which two notes count as the same
+  dedup_window_days: 7          # write side: a note repeating one this recent is not appended
 
 # Decay settings
 decay:

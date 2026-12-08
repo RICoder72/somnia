@@ -71,6 +71,39 @@ def _signature(text):
     return t[:140]
 
 
+_STOPWORDS = {
+    "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "is", "are",
+    "be", "this", "that", "with", "as", "it", "its", "by", "at", "from", "has",
+    "have", "was", "were", "not", "but", "into", "than", "then", "also", "still",
+}
+
+
+def token_set(text):
+    """Content words of a note, normalised like _signature (prefix/dates/punctuation
+    removed), minus stopwords and 1-2 letter tokens."""
+    t = _RUMINATOR_PREFIX.sub("", text or "")
+    t = _ISO_DATE.sub("", t)
+    t = _NON_ALNUM.sub(" ", t.lower())
+    return {w for w in t.split() if len(w) > 2 and w not in _STOPWORDS}
+
+
+def note_similarity(a, b):
+    """Jaccard similarity of the two notes' content-word sets, in [0, 1]."""
+    sa, sb = token_set(a), token_set(b)
+    if not sa or not sb:
+        return 1.0 if (a or "").strip() == (b or "").strip() else 0.0
+    return len(sa & sb) / len(sa | sb)
+
+
+def is_near_duplicate(a, b, threshold=0.6):
+    """True when two notes say the same thing: identical leading signature, or
+    content-word overlap at/above `threshold`. Used on both the write side
+    (append_dream_note, sticky for_next) and the read side (nudge assembly)."""
+    if not a or not b:
+        return False
+    return _signature(a) == _signature(b) or note_similarity(a, b) >= threshold
+
+
 def _humanize_age(days):
     if days <= 0:
         return "today"
@@ -83,7 +116,8 @@ def build_dream_note_nudges(node_id, dream_notes, now=None, *,
                             freshness_days=30,
                             resolution_freshness_days=7,
                             max_per_node=3,
-                            dedup=True):
+                            dedup=True,
+                            dedup_similarity=0.6):
     """Return a list of nudge dicts {id, type, note} for one node's dream_notes."""
     now = now or datetime.now(timezone.utc)
     parsed = [_parse_note(dn) for dn in (dream_notes or [])]
@@ -120,21 +154,24 @@ def build_dream_note_nudges(node_id, dream_notes, now=None, *,
             continue
         surfaced.append({**p, "is_res": False, "age": age})
 
-    # (B) collapse near-duplicates: keep newest, count repeats, track oldest age
+    # (B) collapse near-duplicates: keep newest, count repeats, track oldest age.
+    # Grouping is by content similarity (is_near_duplicate), not just an exact
+    # leading-140-character signature, so reworded repeats collapse too.
     if dedup:
-        groups, order = {}, []
-        for p in surfaced:
-            sig = _signature(p["text"])
-            if sig not in groups:
-                groups[sig] = []
-                order.append(sig)
-            groups[sig].append(p)
+        groups = []  # list of lists; groups[i][0] is the representative
+        for p in sorted(surfaced, key=lambda x: x["ts"] or now, reverse=True):
+            for g in groups:
+                if is_near_duplicate(g[0]["text"], p["text"], dedup_similarity):
+                    g.append(p)
+                    break
+            else:
+                groups.append([p])
         deduped = []
-        for sig in order:
-            g = sorted(groups[sig], key=lambda x: x["ts"] or now)
-            newest = dict(g[-1])
+        for g in groups:
+            g_sorted = sorted(g, key=lambda x: x["ts"] or now)
+            newest = dict(g_sorted[-1])
             newest["count"] = len(g)
-            newest["oldest_age"] = (now - (g[0]["ts"] or now)).days
+            newest["oldest_age"] = (now - (g_sorted[0]["ts"] or now)).days
             deduped.append(newest)
         surfaced = deduped
     else:

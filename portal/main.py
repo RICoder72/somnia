@@ -528,8 +528,8 @@ async def landing():
     errors = health.get("errors_24h", 0)
     err_color = "#f85149" if errors > 0 else "#3fb950"
     daily_cost = health.get("daily_cost_usd", 0)
-    daily_cap = health.get("daily_cap_usd", 2.0)
-    cost_pct = int((daily_cost / daily_cap * 100) if daily_cap else 0)
+    cycles_today = health.get("cycles_today", "—")
+    agent_minutes = health.get("agent_minutes_today", 0)
 
     # Errors stat: clickable when > 0, opens log drill-down modal
     if errors > 0:
@@ -553,7 +553,9 @@ async def landing():
       {health_stat("Inbox", health.get("inbox_depth", "—"))}
       {health_stat("Dreams / 7d", health.get("dreams_last_7d", "—"))}
       {err_stat_html}
-      {health_stat("Daily cost", f'${daily_cost:.3f} ({cost_pct}%)')}
+      {health_stat("Cycles today", cycles_today)}
+      {health_stat("Agent min", f'{agent_minutes:.0f}')}
+      {health_stat("CLI est.", f'${daily_cost:.3f}')}
     </div>"""
 
     # ── Solo-work feed ────────────────────────────────────────────────

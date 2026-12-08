@@ -35,7 +35,7 @@ For each evaluated node:
 - **Flag connections** (`suggest_prune_edge`): For edges connecting two faded, unrelated nodes — suggest pruning. Never auto-delete.
 - **Leave alone**: If a node is genuinely obsolete and disconnected, just skip it. Natural decay will handle it.
 
-Call `somnia_apply_operations` with your full operations list.
+Call `somnia_apply_operations` once with your full operations list, passing the `dream_id` from your dispatch params.
 
 ### Step 4 — Report
 Respond with:

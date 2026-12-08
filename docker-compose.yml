@@ -89,6 +89,15 @@ services:
       OP_SERVICE_ACCOUNT_TOKEN: ${OP_SERVICE_ACCOUNT_TOKEN:-}
       CREDENTIALS_API_KEY: ${CREDENTIALS_API_KEY:-}
       DATABASE_URL: "postgresql://${POSTGRES_USER:-somnia}:${POSTGRES_PASSWORD}@somnia-postgres:5432/somnia"
+      # Public base URL for share links (publish_file, publish_md_as_pdf, publish).
+      # Required: without it Vigil hands out http://localhost links.
+      SOMNIA_PUBLIC_URL: ${SOMNIA_PUBLIC_URL:?SOMNIA_PUBLIC_URL must be set in .env, e.g. https://your.host}
+      # Git identity for commits made through Vigil's git tools. The image also
+      # bakes a default (vigil/Dockerfile); these let .env override it.
+      GIT_AUTHOR_NAME: ${VIGIL_GIT_NAME:-Claude (Somnia)}
+      GIT_AUTHOR_EMAIL: ${VIGIL_GIT_EMAIL:-claude@somnia.local}
+      GIT_COMMITTER_NAME: ${VIGIL_GIT_NAME:-Claude (Somnia)}
+      GIT_COMMITTER_EMAIL: ${VIGIL_GIT_EMAIL:-claude@somnia.local}
     networks:
       - mcp-net
     healthcheck:
