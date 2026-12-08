@@ -30,7 +30,7 @@ def register(mcp: FastMCP):
             )
 
             if result.returncode != 0:
-                return f"❌ Dashboard generation failed:\\n{result.stderr}"
+                return f"❌ Dashboard generation failed:\n{result.stderr}"
 
             # Copy to domain-specific output
             import shutil
@@ -41,7 +41,7 @@ def register(mcp: FastMCP):
             shutil.copy2(src, dest_dir / "project-dashboard.html")
 
             url = f"{PUBLIC_BASE_URL}/{domain}/project-dashboard.html"
-            return f"✅ Dashboard regenerated\\n{result.stdout.strip()}\\n📎 {url}"
+            return f"✅ Dashboard regenerated\n{result.stdout.strip()}\n📎 {url}"
 
         except subprocess.TimeoutExpired:
             return "❌ Dashboard generation timed out (30s)"
@@ -74,11 +74,11 @@ def register(mcp: FastMCP):
             )
 
             if result.returncode != 0:
-                return f"❌ Cost savings report generation failed:\\n{result.stderr}"
+                return f"❌ Cost savings report generation failed:\n{result.stderr}"
 
-            portal_url = f"{PUBLIC_BASE_URL.rstrip('/output')}/portal/reports/{domain}/view?file=cost-savings-report.html"
-            return (f"✅ Cost & savings report regenerated\\n"
-                    f"{result.stdout.strip()}\\n"
+            portal_url = f"{PUBLIC_BASE_URL.removesuffix('/output')}/portal/reports/{domain}/view?file=cost-savings-report.html"
+            return (f"✅ Cost & savings report regenerated\n"
+                    f"{result.stdout.strip()}\n"
                     f"📎 {portal_url}")
 
         except subprocess.TimeoutExpired:

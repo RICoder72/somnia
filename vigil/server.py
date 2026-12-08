@@ -40,8 +40,22 @@ from api.shares import register as register_shares_api
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# Run database migrations before starting
-asyncio.run(init_db())
+# Run database migrations before starting. Postgres may still be coming up
+# after a host reboot; retry instead of crash-looping the container (REVIEW.md M-7).
+def _init_db_with_retry(attempts: int = 20, delay_s: float = 3.0) -> None:
+    import time
+    for attempt in range(1, attempts + 1):
+        try:
+            asyncio.run(init_db())
+            return
+        except Exception as e:
+            if attempt == attempts:
+                raise
+            logger.warning(f"init_db failed (attempt {attempt}/{attempts}): {e}; retrying in {delay_s}s")
+            time.sleep(delay_s)
+
+
+_init_db_with_retry()
 
 # Initialize FastMCP
 mcp = FastMCP("Vigil")

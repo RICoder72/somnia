@@ -161,12 +161,12 @@ def register(mcp: FastMCP):
 
         if entity_type:
             rows = await pool.fetch(
-                "SELECT * FROM type_schemas WHERE domain = $1 AND entity_type = $2",
+                "SELECT * FROM entity_type_schemas WHERE domain = $1 AND entity_type = $2",
                 domain, entity_type,
             )
         else:
             rows = await pool.fetch(
-                "SELECT * FROM type_schemas WHERE domain = $1 ORDER BY entity_type",
+                "SELECT * FROM entity_type_schemas WHERE domain = $1 ORDER BY entity_type",
                 domain,
             )
 

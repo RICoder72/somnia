@@ -2,6 +2,14 @@
 Shared fixtures for Vigil tests.
 """
 
+import os
+
+# Vigil's config refuses to import without these (REVIEW.md H-2: no baked-in
+# defaults). Tests never connect, so placeholders are enough.
+os.environ.setdefault("SOMNIA_PUBLIC_URL", "https://vigil.test")
+os.environ.setdefault("DATABASE_URL", "postgresql://test:test@localhost:1/test")
+os.environ.setdefault("JWT_SECRET", "test-secret")
+
 import pytest
 from pathlib import Path
 from unittest.mock import patch
@@ -34,3 +42,4 @@ def mock_domain(tmp_data_root):
     (domain_dir / "state.json").write_text('{"created": "2025-01-01"}')
 
     return domain_dir
+

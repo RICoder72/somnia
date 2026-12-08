@@ -227,6 +227,8 @@ def container_rebuild(container: str, repo_path: str = "", dockerfile: str = "")
 
     # Build context: subdirectory within repo (for monorepo layout)
     build_ctx = reg.get("build_context", "")
+    if build_ctx in (".", "./"):
+        build_ctx = ""
     if build_ctx:
         try:
             build_dir = (repo / _relpath(build_ctx, "build_context")).resolve()

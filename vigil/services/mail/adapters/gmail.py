@@ -39,7 +39,29 @@ class GmailAdapter(MailAdapter):
         
         # Get token path from account config, with fallback to default
         self._token_path = Path(account.config.get("token_path", str(DEFAULT_TOKEN_PATH)))
+        # /data/config is mounted read-only, so a refreshed token cannot be written
+        # back there (REVIEW.md M-7). Refreshed tokens go to /data/tokens and are
+        # preferred on the next connect when present.
+        self._writable_token_path = Path("/data/tokens") / self._token_path.name
+        if self._writable_token_path.exists():
+            self._token_path = self._writable_token_path
     
+    def _save_token(self, token_json: str) -> None:
+        """Persist a refreshed token, falling back to /data/tokens when the
+        configured path is on a read-only mount."""
+        import os
+        for target in (self._token_path, self._writable_token_path):
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, 'w') as f:
+                    f.write(token_json)
+                self._token_path = target
+                return
+            except OSError as e:
+                logger.warning(f"Could not write refreshed token to {target}: {e}")
+        logger.error("Refreshed token could not be persisted anywhere; it will be refreshed again next connect")
+
     async def connect(self) -> bool:
         """Connect to Gmail API."""
         try:
@@ -61,8 +83,7 @@ class GmailAdapter(MailAdapter):
             
             if creds.expired and creds.refresh_token:
                 creds.refresh(Request())
-                with open(self._token_path, 'w') as f:
-                    f.write(creds.to_json())
+                self._save_token(creds.to_json())
             
             self._service = build('gmail', 'v1', credentials=creds)
             

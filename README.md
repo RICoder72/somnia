@@ -6,7 +6,7 @@ Somnia gives Claude persistent memory, real-world reach, and continuity across c
 
 ## Architecture
 
-Somnia is composed of six services that run as Docker containers on a shared network, plus a PostgreSQL database.
+Somnia runs as a fleet of Docker containers on one network (`mcp-net`) plus a PostgreSQL database: the services described below (Quies, Vigil, Fabrica, Forge, Portal, Router), the Discord MCP, the auth and credentials services, a watchdog and the Signal REST API. The router on port 8080 is the only service with a published host port; everything else is reachable only on `mcp-net`, through the router's OAuth `auth_request`.
 
 ### Quies — Memory & Dream Cycle
 
@@ -64,7 +64,7 @@ An nginx reverse proxy that fronts all services on a single port (8080). Handles
 
 - Docker and Docker Compose
 - A host with at least 2 GB RAM and 10 GB free storage
-- Anthropic API key (for Quies dream cycles)
+- A Claude Code OAuth token (`claude setup-token`) for Quies dream cycles; they run through the Claude Code CLI on the subscription, not the API
 - Git
 
 ### 1. Create the Docker network
@@ -127,13 +127,16 @@ docker compose logs -f quies
 
 Each service exposes an MCP endpoint. Add these to your Claude MCP configuration:
 
-| Service | Port | Endpoint        | Description                    |
-|---------|------|-----------------|--------------------------------|
-| Quies   | 8011 | `/somnia`       | Memory graph and dream cycle   |
-| Vigil   | 8000 | `/vigil`        | Filesystem, git, tools, Store  |
-| Fabrica | 8001 | `/fabrica`      | Container and fleet management |
-| Forge   | 8003 | `/forge`        | Shell workbench                |
-| Router  | 8080 | (all services)  | Unified gateway (optional)     |
+| Service | Internal port | Endpoint   | Description                    |
+|---------|---------------|------------|--------------------------------|
+| Quies   | 8011          | `/somnia`  | Memory graph and dream cycle   |
+| Vigil   | 8000          | `/vigil`   | Filesystem, git, tools, Store  |
+| Fabrica | 8001          | `/fabrica` | Container and fleet management |
+| Forge   | 8003          | `/forge`   | Shell workbench                |
+| Discord | 8004          | `/discord` | Discord admin                  |
+| Router  | 8080          | (all)      | The only published port        |
+
+Connect through the router: `https://<your host>/<endpoint>` with OAuth. The internal ports are not published on the host (they used to be, which bypassed authentication; see REVIEW.md CR-1).
 
 **Direct connections** (no router, simpler setup):
 

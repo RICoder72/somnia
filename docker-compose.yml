@@ -1,6 +1,9 @@
 # Somnia — Docker Compose
 #
-# Three services + PostgreSQL on a shared network.
+# The Somnia fleet + PostgreSQL on a shared network. Only the router publishes a
+# host port; every other service is reachable on mcp-net only.
+# Production launches use Fabrica's fleet registry (config/fleet_registry.json);
+# keep the two in step when you change ports, mounts or environment here.
 # Configure credentials in .env before starting.
 #
 # Usage:

@@ -127,9 +127,9 @@ Solo-work uses a separate `findings` JSON format instead of operations.
 ├──────────────────────────────────────────────────────────────────┤
 │                                                                  │
 │  ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌───────────────┐  │
-│  │  somnia   │  │  vigil   │  │ fabrica  │  │constellation- │  │
-│  │  :8010    │  │  :8020   │  │  :9010   │  │  postgres     │  │
-│  │  :8011    │  │  :8021   │  │          │  │  :5432        │  │
+│  │  quies    │  │  vigil   │  │ fabrica  │  │   somnia-     │  │
+│  │  :8010    │  │  :8000   │  │  :8001   │  │  postgres     │  │
+│  │  :8011    │  │          │  │          │  │  :5432        │  │
 │  │           │  │          │  │          │  │               │  │
 │  │ Daemon +  │  │ Ops, FS, │  │ Fleet    │  │ PostgreSQL    │  │
 │  │ MCP       │  │ Mail,    │  │ mgmt,    │  │ (shared)      │  │
@@ -165,17 +165,20 @@ scheduler:
   max_solo_work_between_interactions: 1   # Max 1 solo-work session per idle period
   solo_work_max_duration_minutes: 20      # Wall clock limit for solo-work
 
-budget:
-  max_cost_per_day: 2.00    # Hard cap across all autonomous phases
-  max_cost_dream: 0.30      # Per-session cap for processing dreams
-  max_cost_rumination: 0.30 # Per-session cap for rumination
-  max_cost_solo_work: 1.00  # Per-session cap for solo-work
+limits:                       # replaces the old dollar budget (REVIEW.md Part B)
+  max_process_per_day: 0      # 0 = unlimited; bounded by inbox depth and the global cooldown
+  max_ruminate_per_day: 2
+  max_solo_work_per_day: 2
+  max_archaeologize_per_day: 1
+  max_agent_minutes_per_day: 90
+  max_tokens_per_day: 4000000 # input + output tokens, all phases, since UTC midnight
 
+# Cost: the CLI's total_cost_usd estimate is still recorded in diagnostics and
+# dream_log and shown in /status, but it gates nothing. All model calls go
+# through the Claude Code CLI with the OAuth token from api.oauth_credentials_ref.
 api:
-  credentials_ref: "op://Key Vault/Anthropic API/credential"
+  credentials_ref: "op://Key Vault/Anthropic API/credential"        # fallback only
   oauth_credentials_ref: "op://Key Vault/Claude Code OAuth/credential"
-  model: "claude-sonnet-4-20250514"
-  max_tokens: 8192
 
 graph:
   subgraph_depth: 3         # Depth for subgraph traversal

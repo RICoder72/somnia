@@ -1030,12 +1030,22 @@ def apply_dream_operations(operations_json):
     try:
         with conn.cursor() as cur:
             for op in operations_json.get('operations', []):
+                op_type = op.get('op')
+                # A failed statement aborts the whole psycopg2 transaction; a
+                # savepoint per operation keeps one bad op from voiding the rest.
+                cur.execute("SAVEPOINT op")
                 try:
-                    op_type = op.get('op')
 
                     if op_type == 'create_node':
                         node_id = op.get('id', str(uuid.uuid4()))
                         pinned = op.get('pinned', False)
+                        content = (op.get('content') or '').strip()
+                        if not content:
+                            results['errors'].append(f"create_node {node_id}: empty content refused")
+                            continue
+                        # One spelling for the type (REVIEW.md M-5: 'wondering_thread'
+                        # nodes were invisible to solo work, which queries 'wondering-thread').
+                        node_type = str(op.get('type', 'memory')).strip().replace('_', '-')
                         valid_statuses = {'established', 'observed', 'hypothesis', 'speculation'}
                         epistemic_status = op.get('epistemic_status', 'hypothesis')
                         if epistemic_status not in valid_statuses:
@@ -1044,37 +1054,72 @@ def apply_dream_operations(operations_json):
                             INSERT INTO nodes (id, type, content, metadata, pinned, epistemic_status)
                             VALUES (%s, %s, %s, %s, %s, %s)
                             ON CONFLICT (id) DO NOTHING
-                        """, (node_id, op.get('type', 'memory'), op.get('content', ''),
+                        """, (node_id, node_type, content,
                               json.dumps(op.get('metadata', {})), pinned, epistemic_status))
                         results['nodes_created'].append(node_id)
 
                     elif op_type == 'create_edge':
-                        edge_id = str(uuid.uuid4())
+                        src, dst = op.get('source_id'), op.get('target_id')
+                        edge_type = op.get('type', 'relates_to')
+                        if not src or not dst:
+                            results['errors'].append("create_edge: source_id and target_id are required")
+                            continue
+                        if src == dst:
+                            results['errors'].append(f"create_edge {src}: self-loop refused")
+                            continue
+                        cur.execute("SELECT id FROM nodes WHERE id IN (%s, %s)", (src, dst))
+                        found = {r[0] for r in cur.fetchall()}
+                        missing = [n for n in (src, dst) if n not in found]
+                        if missing:
+                            results['errors'].append(f"create_edge {src}->{dst}: unknown node(s) {missing}")
+                            continue
+                        # A duplicate (same source, target, type) becomes a reinforcement
+                        # instead of a second edge (REVIEW.md M-5).
                         cur.execute("""
-                            INSERT INTO edges (id, source_id, target_id, type, weight)
-                            VALUES (%s, %s, %s, %s, %s)
-                            ON CONFLICT (id) DO NOTHING
-                        """, (edge_id, op.get('source_id'), op.get('target_id'),
-                              op.get('type', 'relates_to'), op.get('weight', 1.0)))
-                        results['edges_created'].append(edge_id)
-                        # Heat map: warm both nodes involved in new edge
+                            UPDATE edges SET weight = weight + 0.1, last_reinforced = NOW(),
+                                   flagged_for_review = FALSE
+                            WHERE source_id = %s AND target_id = %s AND type = %s
+                            RETURNING id
+                        """, (src, dst, edge_type))
+                        dup = cur.fetchone()
+                        if dup:
+                            results['edges_reinforced'].append(f"{src}->{dst} (existing {edge_type} edge)")
+                        else:
+                            edge_id = str(uuid.uuid4())
+                            cur.execute("""
+                                INSERT INTO edges (id, source_id, target_id, type, weight)
+                                VALUES (%s, %s, %s, %s, %s)
+                                ON CONFLICT (id) DO NOTHING
+                            """, (edge_id, src, dst, edge_type, op.get('weight', 1.0)))
+                            results['edges_created'].append(edge_id)
+                        # Heat map: warm both nodes involved, and count the reinforcement
+                        # on the nodes themselves (REVIEW.md M-4: reinforcement_count was
+                        # stuck at 1 for every node).
                         dream_warmth = cfg('decay.dream_edge_warmth')
-                        for nid in (op.get('source_id'), op.get('target_id')):
-                            if nid:
-                                cur.execute("""
-                                    UPDATE nodes SET decay_state = LEAST(1.0, decay_state + %s),
-                                    memory_layer = 'ltm'
-                                    WHERE id = %s
-                                """, (dream_warmth, nid))
+                        cur.execute("""
+                            UPDATE nodes SET decay_state = LEAST(1.0, decay_state + %s),
+                                   memory_layer = 'ltm',
+                                   reinforcement_count = reinforcement_count + 1
+                            WHERE id IN (%s, %s)
+                        """, (dream_warmth, src, dst))
 
                     elif op_type == 'reinforce_edge':
+                        src, dst = op.get('source_id'), op.get('target_id')
                         cur.execute("""
                             UPDATE edges SET weight = weight + 0.1,
-                            last_reinforced = NOW()
+                            last_reinforced = NOW(),
+                            flagged_for_review = FALSE
                             WHERE source_id = %s AND target_id = %s
-                        """, (op.get('source_id'), op.get('target_id')))
-                        results['edges_reinforced'].append(
-                            f"{op.get('source_id')}->{op.get('target_id')}")
+                        """, (src, dst))
+                        if cur.rowcount == 0:
+                            results['errors'].append(f"reinforce_edge {src}->{dst}: no such edge")
+                            continue
+                        cur.execute("""
+                            UPDATE nodes SET reinforcement_count = reinforcement_count + 1,
+                                   last_accessed = NOW()
+                            WHERE id IN (%s, %s)
+                        """, (src, dst))
+                        results['edges_reinforced'].append(f"{src}->{dst}")
 
                     elif op_type == 'mark_processed':
                         stm_id = op.get('inbox_id') or op.get('stm_node_id')
@@ -1169,7 +1214,9 @@ def apply_dream_operations(operations_json):
                         results.setdefault('prune_suggestions', []).append(
                             f"{source_id}->{target_id}: {reason}")
 
+                    cur.execute("RELEASE SAVEPOINT op")
                 except Exception as e:
+                    cur.execute("ROLLBACK TO SAVEPOINT op")
                     results['errors'].append(f"{op_type}: {str(e)}")
 
             conn.commit()
@@ -3007,16 +3054,18 @@ def _handler_edge_decay(job: dict, budget) -> 'JobResult':
     window_days = edges_cfg.get('decay_window_days', 90)
     decay_factor = edges_cfg.get('decay_factor', 0.95)
     prune_threshold = edges_cfg.get('prune_weight_threshold', 0.10)
-    archive_after = edges_cfg.get('archive_after_flags', 3)
 
     conn = get_conn()
     try:
         with conn.cursor() as cur:
-            # 1. Decay edges not reinforced within window
+            # 1. Decay edges not reinforced within window. Edges that were never
+            #    reinforced have last_reinforced NULL, which made the comparison
+            #    false and left them undecayed forever (REVIEW.md M-3): fall back
+            #    to created_at.
             cur.execute("""
                 UPDATE edges
                 SET weight = weight * %(factor)s
-                WHERE last_reinforced < NOW() - INTERVAL '1 day' * %(window)s
+                WHERE COALESCE(last_reinforced, created_at) < NOW() - INTERVAL '1 day' * %(window)s
                   AND weight > %(threshold)s
                   AND is_structural = FALSE
             """, {
@@ -3036,6 +3085,16 @@ def _handler_edge_decay(job: dict, budget) -> 'JobResult':
             """, {'threshold': prune_threshold})
             newly_flagged = cur.rowcount
 
+            # 2b. Edges that climbed back above the threshold are no longer
+            #     candidates for review.
+            cur.execute("""
+                UPDATE edges
+                SET flagged_for_review = FALSE
+                WHERE weight > %(threshold)s
+                  AND flagged_for_review = TRUE
+            """, {'threshold': prune_threshold})
+            unflagged = cur.rowcount
+
             # 3. Count currently flagged edges (for logging)
             cur.execute("""
                 SELECT COUNT(*) FROM edges WHERE flagged_for_review = TRUE
@@ -3052,13 +3111,13 @@ def _handler_edge_decay(job: dict, budget) -> 'JobResult':
     logger.info(
         f"Scheduler[work_queue]: edge_decay complete — "
         f"{decayed_count} edges decayed, {newly_flagged} newly flagged, "
-        f"{total_flagged} total flagged for review"
+        f"{unflagged} unflagged, {total_flagged} total flagged for review"
     )
 
     log_event('info', 'edge_decay',
-              f'Edge decay pass: {decayed_count} decayed, {newly_flagged} flagged',
+              f'Edge decay pass: {decayed_count} decayed, {newly_flagged} flagged, {unflagged} unflagged',
               {'decayed': decayed_count, 'newly_flagged': newly_flagged,
-               'total_flagged': total_flagged})
+               'unflagged': unflagged, 'total_flagged': total_flagged})
 
     return JobResult(complete=True, tokens_used=0)
 

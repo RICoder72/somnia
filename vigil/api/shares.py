@@ -9,6 +9,7 @@ and generates /p/{uuid} URLs, but nothing was serving them.
 
 import json
 from datetime import datetime, timezone
+import logging
 from pathlib import Path
 from fastmcp import FastMCP
 from starlette.requests import Request
@@ -24,7 +25,9 @@ def _load_shares() -> dict:
     try:
         data = json.loads(SHARES_FILE.read_text())
         return data.get("shares", {})
-    except Exception:
+    except Exception as e:
+        # Read side: serve nothing rather than crash, but say so loudly.
+        logging.getLogger(__name__).error(f"Share manifest unreadable: {e}")
         return {}
 
 

@@ -5,8 +5,8 @@ Tests for tools.git — git operations using real tmp repos.
 import subprocess
 import pytest
 from pathlib import Path
-from fastmcp import FastMCP
 from tools.git import register, _run_git
+from tests._fake_mcp import FakeMCP
 
 
 def _init_repo(path: Path) -> Path:
@@ -24,9 +24,9 @@ def _init_repo(path: Path) -> Path:
 @pytest.fixture
 def git_tools(tmp_data_root):
     """Register git tools on a fresh FastMCP and return tool lookup."""
-    mcp = FastMCP("test")
+    mcp = FakeMCP()
     register(mcp)
-    return mcp._tool_manager._tools
+    return mcp.tools
 
 
 @pytest.fixture
@@ -56,39 +56,39 @@ class TestGitTools:
     async def test_git_status(self, git_tools, repo, tmp_data_root):
         # Path relative to DATA_ROOT
         rel = repo.relative_to(tmp_data_root)
-        result = await git_tools["git_status"].fn(path=str(rel))
+        result = await git_tools["git_status"](path=str(rel))
         assert "Git Status" in result or "nothing to commit" in result.lower()
 
     @pytest.mark.asyncio
     async def test_git_log(self, git_tools, repo, tmp_data_root):
         rel = repo.relative_to(tmp_data_root)
-        result = await git_tools["git_log"].fn(path=str(rel))
+        result = await git_tools["git_log"](path=str(rel))
         assert "Initial commit" in result
 
     @pytest.mark.asyncio
     async def test_git_commit(self, git_tools, repo, tmp_data_root):
         (repo / "new.txt").write_text("new file")
         rel = repo.relative_to(tmp_data_root)
-        result = await git_tools["git_commit"].fn(path=str(rel), message="Add new file")
+        result = await git_tools["git_commit"](path=str(rel), message="Add new file")
         assert "✅" in result or "Committed" in result
 
     @pytest.mark.asyncio
     async def test_git_branch_create_and_list(self, git_tools, repo, tmp_data_root):
         rel = repo.relative_to(tmp_data_root)
-        result = await git_tools["git_branch"].fn(path=str(rel), name="feature")
+        result = await git_tools["git_branch"](path=str(rel), name="feature")
         assert "✅" in result
 
-        result = await git_tools["git_branch"].fn(path=str(rel))
+        result = await git_tools["git_branch"](path=str(rel))
         assert "feature" in result
 
     @pytest.mark.asyncio
     async def test_git_diff_no_changes(self, git_tools, repo, tmp_data_root):
         rel = repo.relative_to(tmp_data_root)
-        result = await git_tools["git_diff"].fn(path=str(rel))
+        result = await git_tools["git_diff"](path=str(rel))
         assert "No changes" in result
 
     @pytest.mark.asyncio
     async def test_not_a_repo(self, git_tools, tmp_data_root):
         (tmp_data_root / "notrepo").mkdir()
-        result = await git_tools["git_status"].fn(path="notrepo")
+        result = await git_tools["git_status"](path="notrepo")
         assert "❌" in result

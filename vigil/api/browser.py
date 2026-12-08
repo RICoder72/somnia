@@ -233,6 +233,9 @@ async function deleteFile(path) {
 function renderFiles(data) {
   const el = document.getElementById('content');
   const domains = data.domains;
+  // Names and paths come from the filesystem: never interpolate them raw into
+  // markup or inline handlers (REVIEW.md M-7).
+  const esc = (s) => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
   if (!domains || Object.keys(domains).length === 0) {
     el.innerHTML = '<div class="empty">No published files yet.</div>';
@@ -242,7 +245,7 @@ function renderFiles(data) {
   let html = '';
   for (const [domain, categories] of Object.entries(domains).sort()) {
     html += `<div class="domain-section">`;
-    html += `<div class="domain-header"><span class="icon">📂</span> ${domain}</div>`;
+    html += `<div class="domain-header"><span class="icon">📂</span> ${esc(domain)}</div>`;
 
     const sortedCats = CAT_ORDER.filter(c => categories[c]);
     // Add any categories not in our predefined order
@@ -255,17 +258,17 @@ function renderFiles(data) {
       if (!files || files.length === 0) continue;
 
       html += `<div class="category-section">`;
-      html += `<div class="category-label">${CAT_LABELS[cat] || cat}</div>`;
+      html += `<div class="category-label">${esc(CAT_LABELS[cat] || cat)}</div>`;
       html += `<div class="file-list">`;
 
       for (const f of files) {
-        const href = `/output/${f.path}`;
+        const href = `/output/${f.path.split('/').map(encodeURIComponent).join('/')}`;
         html += `<div class="file-row">
           <span class="file-icon">${icon(f.extension)}</span>
-          <span class="file-name"><a href="${href}" target="_blank">${f.name}</a></span>
+          <span class="file-name"><a href="${esc(href)}" target="_blank">${esc(f.name)}</a></span>
           <span class="file-size">${formatSize(f.size)}</span>
           <span class="file-date">${formatDate(f.modified)}</span>
-          <button class="file-delete" onclick="deleteFile('${f.path}')" title="Delete">✕</button>
+          <button class="file-delete" data-path="${esc(f.path)}" title="Delete">✕</button>
         </div>`;
       }
 
@@ -276,6 +279,7 @@ function renderFiles(data) {
   }
 
   el.innerHTML = html;
+  el.querySelectorAll('.file-delete').forEach(b => b.addEventListener('click', () => deleteFile(b.dataset.path)));
 }
 
 async function loadFiles() {

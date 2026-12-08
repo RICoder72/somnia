@@ -1,13 +1,12 @@
 """
-work_queue.py — Dream Queue infrastructure (Phase 1)
+work_queue.py: Dream Queue
 
 Async job queue for the Somnia dream cycle.
 Provides: job lifecycle management, activity registry, and cycle runner.
 
-Phase 1: This module is infrastructure only.
-         The existing dream_scheduler() is untouched.
-         Wire in by calling run_cycle() from dream_scheduler once
-         you're ready to migrate an activity type (Phase 2+).
+Live for process_stm and edge_decay (dispatched from dream_scheduler via
+run_cycle). ruminate, solo_work and archaeologize still run on the older
+if/else path in somnia_daemon.py, so cycle_max_tokens applies only to process_stm.
 
 ## Selection Model: Tier + D Score
 

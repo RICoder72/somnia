@@ -31,12 +31,13 @@ SHARES_FILE = PUBLISH_DIR / "_shares.json"
 def _load_shares() -> dict:
     if not SHARES_FILE.exists():
         return {"version": 1, "shares": {}}
-    try:
-        data = json.loads(SHARES_FILE.read_text())
-        data.setdefault("shares", {})
-        return data
-    except Exception:
-        return {"version": 1, "shares": {}}
+    # A corrupt manifest must not be silently replaced by an empty one on the
+    # next publish, which would drop every existing share (REVIEW.md M-7).
+    data = json.loads(SHARES_FILE.read_text())
+    if not isinstance(data, dict):
+        raise ValueError(f"{SHARES_FILE} is not a JSON object")
+    data.setdefault("shares", {})
+    return data
 
 
 def _save_shares(data: dict) -> None:

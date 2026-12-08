@@ -18,7 +18,7 @@ docker run -d --name vigil --network mcp-net --expose 8000 \
   -e CREDENTIALS_API_KEY=<key> vigil:latest
 ```
 
-Tests use pytest (`pip install -e ".[test]"` then `pytest tests/ -v`). CI runs via GitHub Actions (test, lint, docker-build). The project uses `pyproject.toml` with setuptools and installs via `uv pip install --system -e .` inside the container.
+Tests use pytest (`pip install -e ".[test]"` then `pytest tests/ -v`). There is no CI; run the tests locally before a rebuild. The project uses `pyproject.toml` with setuptools and installs via `uv pip install --system -e .` inside the container.
 
 ## Architecture
 
@@ -45,8 +45,8 @@ The `supernote` service is standalone (no adapter pattern) — it handles Supern
 ## Key Conventions
 
 - **Python 3.12**, type hints used throughout
-- **Async:** Git tools and service adapter methods are `async`; filesystem and shell tools are sync
+- **Async:** Git tools, filesystem tools (they take a `ctx` for workspace scope) and service adapter methods are `async`; shell and most other tools are sync
 - All file paths in tools are relative to `/data` and validated through `core.paths.validate()`
-- Config lives in `/data/config/`, domain contexts in `/data/domains/`
+- Config lives in `/data/config/` (read-only in the container; refreshed Google tokens go to `/data/tokens/`), workspaces in `/data/workspaces/` (`/data/domains/` is deprecated)
 - Credentials split: user-facing passwords go through `tools/secrets.py` (1Password `op` CLI directly); infrastructure secrets go through `core/credentials.py` (Credentials Service HTTP API)
 - Tools return emoji-prefixed status strings (e.g., `"✅ Done"`, `"❌ Error: ..."`)
