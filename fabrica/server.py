@@ -359,8 +359,13 @@ def container_start(
             if source_path.exists():
                 for line in source_path.read_text().splitlines():
                     line = line.strip()
+                    if line.startswith("export "):
+                        line = line[len("export "):].lstrip()
                     if line.startswith(f"{var_name}="):
-                        argv += ["-e", f"{var_name}={line.split('=', 1)[1]}"]
+                        value = line.split("=", 1)[1].strip()
+                        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                            value = value[1:-1]
+                        argv += ["-e", f"{var_name}={value}"]
                         break
 
         # Volumes: explicit arg wins, then registry
